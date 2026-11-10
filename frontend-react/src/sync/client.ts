@@ -16,6 +16,19 @@ export interface GroupInfo {
 // Configurable at build time; defaults to a same-origin /api/v1 (prod behind a proxy).
 export const API_BASE = import.meta.env.VITE_API_URL ?? '/api/v1'
 
+/**
+ * Public APP key embedded at build time (VITE_APP_KEY, mobile builds only).
+ * It lets the app work without the owner's server password: normal app access
+ * (groups still require their per-group token / invite code, stats readable),
+ * while the server rejects it on admin endpoints (donations counter). A key
+ * typed manually by the user always takes priority.
+ */
+const EMBEDDED_APP_KEY: string = import.meta.env.VITE_APP_KEY ?? ''
+function apiKeyToSend(): string | null {
+  const stored = getApiKey()
+  return stored && stored.length > 0 ? stored : EMBEDDED_APP_KEY.length > 0 ? EMBEDDED_APP_KEY : null
+}
+
 export class SyncError extends Error {
   status?: number
   constructor(message: string, status?: number) {
@@ -36,7 +49,7 @@ function requestTimeout(): AbortSignal | undefined {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const key = getApiKey()
+  const key = apiKeyToSend()
   const groupToken = getGroupTokenFromPath(path)
   const url = `${API_BASE}${path}`
   const headers: Record<string, string> = {
@@ -94,7 +107,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export interface AppStats {
   month: string
   monthly_users: number
-  users_goal: number
+  /** Monthly user capacity funded by this month's donations (server: linear model). */
+  users_capacity: number
   monthly_donations: number
   donations_goal: number
   donations_month: string

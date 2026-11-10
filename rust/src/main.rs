@@ -61,6 +61,10 @@ impl EventBus {
 #[derive(Clone)]
 pub struct Config {
     pub api_key: String,
+    /// Public key embedded in the mobile app at build time. Grants normal app
+    /// access (groups still require their per-group token, stats are readable)
+    /// but NEVER the admin endpoints (donations total). Empty = disabled.
+    pub app_key: String,
     pub vapid_private_key: String,
     pub vapid_subject: String,
     pub cors_origins: Vec<String>,
@@ -91,6 +95,7 @@ fn load_config() -> Config {
     let cors = env("CORS_ORIGINS", "http://localhost:3060,http://localhost:8065");
     Config {
         api_key: env("API_KEY", ""),
+        app_key: env("APP_KEY", ""),
         vapid_private_key: env("VAPID_PRIVATE_KEY", ""),
         vapid_subject: env("VAPID_SUBJECT", "mailto:admin@example.com"),
         cors_origins: cors.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
@@ -134,13 +139,17 @@ async fn ping() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// Shared instance password gate (X-API-Key). No-op when API_KEY is unset.
+/// Instance gate (X-API-Key). No-op when no key is configured (dev mode).
+/// Accepts the owner key (API_KEY) or the public app key (APP_KEY) — group
+/// data stays protected by the per-group token on top of this.
 async fn require_api_key(st: &AppState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
-    if st.cfg.api_key.is_empty() {
+    if st.cfg.api_key.is_empty() && st.cfg.app_key.is_empty() {
         return Ok(());
     }
     let given = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !ct_eq(given, &st.cfg.api_key) {
+    let owner = !st.cfg.api_key.is_empty() && ct_eq(given, &st.cfg.api_key);
+    let app = !st.cfg.app_key.is_empty() && ct_eq(given, &st.cfg.app_key);
+    if !owner && !app {
         return Err(detail(StatusCode::UNAUTHORIZED, "Mot de passe du serveur invalide"));
     }
     Ok(())
@@ -177,15 +186,22 @@ async fn check_group_token(st: &AppState, g: &db::Group, headers: &axum::http::H
 /// to be transparent, but the gate keeps anonymous scraping off the box.
 async fn system_stats(State(st): State<AppState>) -> Json<Value> {
     let users = st.db.monthly_users().await.unwrap_or(0);
-    let (users_goal, donations, donations_goal, donations_month) = st
+    let (capacity_users, capacity_donations, donations, donations_goal, donations_month) = st
         .db
         .stats_meta()
         .await
-        .unwrap_or((100, 0.0, 50.0, String::new()));
+        .unwrap_or((80000, 12.0, 0.0, 50.0, String::new()));
+    // The donations bar funds the users bar: linear capacity
+    // (default 12 EUR/month <-> 80 000 monthly users, tunable in server_meta).
+    let users_capacity = if capacity_donations > 0.0 {
+        ((donations * capacity_users as f64) / capacity_donations).round() as u64
+    } else {
+        0
+    };
     Json(json!({
         "month": db::current_month(),
         "monthly_users": users,
-        "users_goal": users_goal,
+        "users_capacity": users_capacity,
         "monthly_donations": donations,
         "donations_goal": donations_goal,
         "donations_month": donations_month,
@@ -201,8 +217,19 @@ struct DonationsBody {
 }
 
 /// Owner-maintained: set this month's donation total (bar target/actual in
-/// the app's settings panel). Behind the instance password.
-async fn set_donations(State(st): State<AppState>, Json(body): Json<DonationsBody>) -> Result<Json<Value>, Response> {
+/// the app's settings panel). OWNER KEY ONLY: the public app key is rejected
+/// so nobody with the decompiled APK can rewrite the public counters.
+async fn set_donations(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<DonationsBody>,
+) -> Result<Json<Value>, Response> {
+    if !st.cfg.api_key.is_empty() {
+        let given = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !ct_eq(given, &st.cfg.api_key) {
+            return Err(detail(StatusCode::FORBIDDEN, "Clé administrateur requise"));
+        }
+    }
     if body.amount < 0.0 {
         return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "amount: >= 0"));
     }
@@ -846,6 +873,7 @@ mod tests {
             db: db::open(&p).unwrap(),
             cfg: Arc::new(Config {
                 api_key: String::new(),
+                app_key: String::new(),
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -1031,6 +1059,7 @@ mod tests {
             db: db::open(&p).unwrap(),
             cfg: Arc::new(Config {
                 api_key: "test_server_key".into(),
+                app_key: String::new(),
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -1053,6 +1082,125 @@ mod tests {
 
     fn app_with_key(tag: &str) -> Router {
         build_app(test_state_with_key(tag))
+    }
+
+    /// State with BOTH keys configured: owner key (API_KEY) + public app key (APP_KEY).
+    fn app_with_keys(tag: &str) -> Router {
+        let p = format!("/tmp/ardoise-maintest-keys-{}-{}.db", std::process::id(), tag);
+        let _ = std::fs::remove_file(&p);
+        let static_dir = format!("/tmp/ardoise-maintest-keys-{}-{}-static", std::process::id(), tag);
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(format!("{static_dir}/index.html"), "<html>shell</html>").unwrap();
+        build_app(AppState {
+            db: db::open(&p).unwrap(),
+            cfg: Arc::new(Config {
+                api_key: "test_server_key".into(),
+                app_key: "test_app_key".into(),
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+                cors_origins: vec![],
+                port: 0,
+                data_file: p,
+                static_dir,
+                version: "t".into(),
+                max_groups_per_key: 100,
+                max_ops_per_group: 500000,
+                max_writes_per_min: 60,
+                max_sse_per_key: 20,
+            }),
+            push_cfg: Arc::new(PushConfig {
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+            }),
+            events: EventBus::default(),
+        })
+    }
+
+    async fn get_with_key(app: &Router, uri: &str, key: &str) -> StatusCode {
+        let req = Request::builder()
+            .uri(uri)
+            .header("x-api-key", key)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn app_key_grants_app_access_but_never_admin() {
+        let app = app_with_keys("ak");
+        // Stats: readable with the app key...
+        assert_eq!(get_with_key(&app, "/api/v1/system/stats", "test_app_key").await, StatusCode::OK);
+        // ...and with the owner key, but not without a key.
+        assert_eq!(get_with_key(&app, "/api/v1/system/stats", "test_server_key").await, StatusCode::OK);
+        let req = Request::builder().uri("/api/v1/system/stats").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // Group flow with the APP key: register is open (group token scopes it later)...
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/groups/register")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_app_key")
+            .body(Body::from(r#"{"groupId": "appkey-g"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let token = body["groupToken"].as_str().unwrap().to_string();
+
+        // ...sync works with the app key + the group token (the code, not the key, protects data)...
+        assert_eq!(
+            sync_with_key(&app, "appkey-g", &token, "test_app_key", json!({ "ops": [], "since": 0 })).await,
+            StatusCode::OK
+        );
+        // ...and a wrong group token is still rejected.
+        assert_eq!(
+            sync_with_key(&app, "appkey-g", "sk_g_wrong", "test_app_key", json!({ "ops": [], "since": 0 })).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Admin: the APP key is REJECTED on the donations endpoint...
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/system/stats/donations")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", "test_app_key")
+                    .body(Body::from(r#"{"amount": 999}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        // ...the OWNER key is accepted.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/system/stats/donations")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", "test_server_key")
+                    .body(Body::from(r#"{"amount": 12.5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    async fn sync_with_key(app: &Router, gid: &str, group_token: &str, api_key: &str, body: Value) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/groups/{gid}/sync"))
+            .header("content-type", "application/json")
+            .header("x-api-key", api_key)
+            .header("x-group-token", group_token)
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
     }
 
     async fn stats_json(app: &Router) -> Value {
@@ -1080,7 +1228,7 @@ mod tests {
 
         let v = stats_json(&app).await;
         assert_eq!(v["monthly_users"], 0);
-        assert_eq!(v["users_goal"], 100);
+        assert_eq!(v["users_capacity"], 0, "no donations -> no funded capacity");
         assert_eq!(v["monthly_donations"], 0.0);
         assert_eq!(v["donations_goal"], 50.0);
         assert_eq!(v["currency"], "EUR");
@@ -1115,6 +1263,8 @@ mod tests {
         let v = stats_json(&app).await;
         assert_eq!(v["monthly_donations"], 12.5);
         assert_eq!(v["donations_month"], db::current_month());
+        // 12.5 EUR * 80000 / 12 EUR, rounded = 83333 funded users.
+        assert_eq!(v["users_capacity"], 83333);
 
         // Negative amount: clean 422, never a 500.
         let req = Request::builder()
@@ -1296,6 +1446,7 @@ mod tests {
             db: db::open(&p).unwrap(),
             cfg: Arc::new(Config {
                 api_key: String::new(), // empty = dev mode
+                app_key: String::new(), // dev state: no app key
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],

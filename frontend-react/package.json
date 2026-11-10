@@ -11,8 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "cap:sync": "cap sync android",
-    "build:mobile:test": "VITE_API_URL=http://10.0.2.2:8065/api/v1 tsc -b && VITE_API_URL=http://10.0.2.2:8065/api/v1 vite build && cap sync android",
-    "build:mobile:prod": "VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 tsc -b && VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 vite build && cap sync android"
+    "build:mobile:test": "VITE_API_URL=http://10.0.2.2:8065/api/v1 VITE_APP_KEY=localapp tsc -b && VITE_API_URL=http://10.0.2.2:8065/api/v1 VITE_APP_KEY=localapp vite build && cap sync android",
+    "build:mobile:prod": "VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 VITE_APP_KEY=XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U tsc -b && VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 VITE_APP_KEY=XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U vite build && cap sync android"
   },
   "dependencies": {
     "@capacitor/core": "^8.6.0",

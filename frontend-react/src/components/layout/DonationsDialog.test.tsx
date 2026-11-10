@@ -16,7 +16,7 @@ import { DonationsDialog, monthLabel, barPct } from './DonationsDialog'
 const STATS: AppStats = {
   month: '2026-07',
   monthly_users: 42,
-  users_goal: 100,
+  users_capacity: 80000,
   monthly_donations: 12.5,
   donations_goal: 50,
   donations_month: '2026-07',
@@ -69,9 +69,10 @@ describe('DonationsDialog', () => {
     renderDialog()
     await flush()
     // Radix Dialog content is portaled to document.body, not the container.
-    const text = document.body.textContent ?? ''
+    // Normalize group separators (ICU-dependent: narrow nbsp, nbsp or space).
+    const text = (document.body.textContent ?? '').replace(/[\u202F\u00A0]/g, ' ')
     expect(text).toContain('42')
-    expect(text).toContain('objectif 100')
+    expect(text).toContain('capacite 80 000')
     expect(text).toContain('12,50') // formatCents(1250)
     expect(text).toContain('50,00') // formatCents(5000)
     expect(text).toContain('Dons de juillet 2026')

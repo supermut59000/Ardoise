@@ -286,8 +286,12 @@ pub fn open(path: &str) -> Result<Db> {
     }
     // Migration: server_meta gains the donations-panel columns the same way
     // (idempotent per column).
+    // Capacity model: donations fund a monthly user capacity, linear
+    // (default 12 EUR/month <-> 80 000 monthly users). Both knobs live in the
+    // DB so the owner can re-size the infra claim without a redeploy.
     for (column, definition) in [
-        ("users_goal", "INTEGER NOT NULL DEFAULT 100"),
+        ("capacity_users", "INTEGER NOT NULL DEFAULT 80000"),
+        ("capacity_donations", "REAL NOT NULL DEFAULT 12"),
         ("donations", "REAL NOT NULL DEFAULT 0"),
         ("donations_goal", "REAL NOT NULL DEFAULT 50"),
         ("donations_month", "TEXT NOT NULL DEFAULT ''"),
@@ -451,16 +455,16 @@ impl Db {
         .await
     }
 
-    /// (users_goal, donations, donations_goal, donations_month) from the
-    /// single server_meta row.
-    pub async fn stats_meta(&self) -> Result<(i64, f64, f64, String)> {
+    /// (capacity_users, capacity_donations, donations, donations_goal,
+    /// donations_month) from the single server_meta row.
+    pub async fn stats_meta(&self) -> Result<(i64, f64, f64, f64, String)> {
         self.with_reader(|conn| {
-            let (ug, d, dg, dm): (i64, f64, f64, String) = conn.query_row(
-                "SELECT users_goal, donations, donations_goal, donations_month FROM server_meta WHERE id = 1",
+            let (cu, cd, d, dg, dm): (i64, f64, f64, f64, String) = conn.query_row(
+                "SELECT capacity_users, capacity_donations, donations, donations_goal, donations_month FROM server_meta WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
-            Ok((ug, d, dg, dm))
+            Ok((cu, cd, d, dg, dm))
         })
         .await
     }
@@ -808,10 +812,10 @@ mod tests {
         db.heartbeat("gA").await; // duplicate: no second row
         db.heartbeat("gB").await;
         assert_eq!(db.monthly_users().await.unwrap(), 2);
-        let (ug, d, dg, dm) = db.stats_meta().await.unwrap();
-        assert_eq!((ug, d, dg, dm), (100, 0.0, 50.0, String::new()));
+        let (cu, cd, d, dg, dm) = db.stats_meta().await.unwrap();
+        assert_eq!((cu, cd, d, dg, dm), (80000, 12.0, 0.0, 50.0, String::new()));
         db.set_donations(12.5, "2026-07").await.unwrap();
-        let (_, d, _, dm) = db.stats_meta().await.unwrap();
+        let (_, _, d, _, dm) = db.stats_meta().await.unwrap();
         assert_eq!(d, 12.5);
         assert_eq!(dm, "2026-07");
         let _ = std::fs::remove_file(&p);

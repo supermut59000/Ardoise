@@ -130,9 +130,13 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
               <StatBar
                 icon={<Users className="size-3.5" />}
                 label="Utilisateurs du mois"
-                valueText={String(stats.monthly_users)}
-                goalText={`objectif ${stats.users_goal}`}
-                pct={barPct(stats.monthly_users, stats.users_goal)}
+                valueText={stats.monthly_users.toLocaleString('fr-FR')}
+                goalText={
+                  stats.users_capacity > 0
+                    ? `capacite ${stats.users_capacity.toLocaleString('fr-FR')} (financee par les dons)`
+                    : 'capacite 0 — les dons financent la capacite'
+                }
+                pct={barPct(stats.monthly_users, stats.users_capacity)}
               />
               <StatBar
                 icon={<HandCoins className="size-3.5" />}
