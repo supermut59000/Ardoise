@@ -1387,33 +1387,33 @@ mod tests {
         let app = app_with_key("diff");
         
         // Register group A
-        let (_, bodyA) = register_with_token(&app, "gtoken-A").await;
-        let tokenA = bodyA["groupToken"].as_str().unwrap().to_string();
+        let (_, body_a) = register_with_token(&app, "gtoken-A").await;
+        let token_a = body_a["groupToken"].as_str().unwrap().to_string();
         
         // Register group B
-        let (_, bodyB) = register_with_token(&app, "gtoken-B").await;
-        let tokenB = bodyB["groupToken"].as_str().unwrap().to_string();
+        let (_, body_b) = register_with_token(&app, "gtoken-B").await;
+        let token_b = body_b["groupToken"].as_str().unwrap().to_string();
         
         // Token A should not work for group B
-        let res = pull_with_token(&app, "gtoken-B", &tokenA).await;
+        let res = pull_with_token(&app, "gtoken-B", &token_a).await;
         assert_eq!(res, StatusCode::FORBIDDEN, "group A token should not work for group B");
         
         // Token B should work for group B
-        let res = pull_with_token(&app, "gtoken-B", &tokenB).await;
+        let res = pull_with_token(&app, "gtoken-B", &token_b).await;
         assert_eq!(res, StatusCode::OK, "group B token should work for group B");
     }
 
     #[tokio::test]
     async fn user_events_token_scoped_to_valid_groups() {
         let app = app_with_key("multi-gt");
-        let (_, bodyA) = register_with_token(&app, "mu-A").await;
-        let tokenA = bodyA["groupToken"].as_str().unwrap().to_string();
+        let (_, body_a) = register_with_token(&app, "mu-A").await;
+        let token_a = body_a["groupToken"].as_str().unwrap().to_string();
         register_with_token(&app, "mu-B").await;
         // Token of A on B alone: forbidden (cross-group leak closed)...
         let req = Request::builder()
             .uri("/api/v1/groups/events?groups=mu-B")
             .header("x-api-key", "test_server_key")
-            .header("x-group-token", &tokenA)
+            .header("x-group-token", &token_a)
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
@@ -1421,14 +1421,14 @@ mod tests {
         let req = Request::builder()
             .uri("/api/v1/groups/events?groups=mu-A")
             .header("x-api-key", "test_server_key")
-            .header("x-group-token", &tokenA)
+            .header("x-group-token", &token_a)
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
         let req = Request::builder()
             .uri("/api/v1/groups/events?groups=mu-A,mu-B")
             .header("x-api-key", "test_server_key")
-            .header("x-group-token", &tokenA)
+            .header("x-group-token", &token_a)
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);

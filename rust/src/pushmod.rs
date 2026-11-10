@@ -9,13 +9,12 @@
 use crate::db::{Db, Sub};
 use crate::wire::OperationWire;
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes128Gcm, Key, Nonce};
+use aes_gcm::Aes128Gcm;
 use base64::Engine;
 use hkdf::Hkdf;
-use p256::elliptic_curve::generic_array::GenericArray;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::ecdsa::signature::Signer;
 use p256::elliptic_curve::ecdh::diffie_hellman;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{SecretKey as P256Secret, PublicKey};
 use rand::RngCore;
 use serde_json::Value;
@@ -55,7 +54,7 @@ fn random_p256() -> p256::SecretKey {
     let mut bytes = [0u8; 32];
     loop {
         rand::thread_rng().fill_bytes(&mut bytes);
-        if let Ok(sk) = p256::SecretKey::from_bytes(&GenericArray::clone_from_slice(&bytes)) {
+        if let Ok(sk) = p256::SecretKey::from_slice(&bytes) {
             return sk;
         }
     }
@@ -68,7 +67,7 @@ pub(crate) fn vapid_secret(cfg: &Config) -> Option<P256Secret> {
     if scalar.len() != 32 {
         return None;
     }
-    P256Secret::from_bytes(&GenericArray::clone_from_slice(&scalar)).ok()
+    P256Secret::from_slice(&scalar).ok()
 }
 
 impl Config {
@@ -121,7 +120,7 @@ pub(crate) fn vapid_jwt(cfg: &Config, secret: &P256Secret, endpoint: &str) -> Op
     // strict verifiers (cryptography, FCM) reject. normalize_s() -> Some
     // only when it actually flipped s, hence unwrap_or(sig).
     let sig = sig.normalize_s().unwrap_or(sig);
-    Some(format!("{signing_input}.{}", b64url().encode(sig.to_bytes().as_slice())))
+    Some(format!("{signing_input}.{}", b64url().encode(&sig.to_bytes()[..])))
 }
 
 /// {cents / 100:.2f} with the French decimal comma, e.g. 4250 -> "42,50 EUR".
@@ -260,8 +259,11 @@ pub(crate) fn encrypt_ecce_aes128gcm(sub: &Sub, payload: &str) -> Result<Vec<u8>
 
     let mut pt = payload.as_bytes().to_vec();
     pt.push(0x02); // single-record "last record" delimiter (RFC 8291)
-    let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&cek));
-    let ct = cipher.encrypt(Nonce::from_slice(&nonce), pt.as_slice()).map_err(|e| e.to_string())?;
+    let cipher = Aes128Gcm::new_from_slice(&cek).map_err(|e| e.to_string())?;
+    // Slice -> array conversion inferred from encrypt()'s nonce type: avoids
+    // naming generic-array 0.14 constructors (deprecated upstream).
+    let nonce_arr = nonce.into();
+    let ct = cipher.encrypt(&nonce_arr, pt.as_slice()).map_err(|e| e.to_string())?;
     out.extend_from_slice(&ct);
     Ok(out)
 }
@@ -499,8 +501,8 @@ mod tests {
         Hkdf::<Sha256>::new(Some(&wire[0..16]), &hkdf_auth)
             .expand(b"Content-Encoding: nonce\0", &mut nonce)
             .unwrap();
-        let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&cek));
-        let pt = cipher.decrypt(Nonce::from_slice(&nonce), &wire[86..]).unwrap();
+        let cipher = Aes128Gcm::new_from_slice(&cek).unwrap();
+        let pt = cipher.decrypt(&nonce.into(), &wire[86..]).unwrap();
         let mut expected = payload.as_bytes().to_vec();
         expected.push(0x02);
         assert_eq!(pt, expected);
@@ -523,5 +525,47 @@ mod tests {
         assert_eq!(amount(&json!({"amountCents": 42.5})), "0,42 EUR");
         assert_eq!(amount(&json!({"amountCents": "12"})), ""); // not a number
         assert_eq!(amount(&json!({})), "");
+    }
+
+    /// Tripwire for the generic-array 0.14 cleanup: the non-deprecated call
+    /// forms used in production (SecretKey::from_slice, new_from_slice,
+    /// slice->array conversion, &bytes[..]) must produce byte-identical results
+    /// to the deprecated forms they replaced. Push crypto failures are silent
+    /// (FCM just rejects the subscription), so the equivalence is asserted here.
+    #[test]
+    #[allow(deprecated)]
+    fn crypto_api_swap_is_byte_identical() {
+        use aes_gcm::{Key, Nonce};
+        use p256::elliptic_curve::generic_array::GenericArray;
+
+        // 1) P-256 secret key parsing (VAPID raw scalar + random ephemeral key)
+        let scalar = [7u8; 32];
+        let old = P256Secret::from_bytes(&GenericArray::clone_from_slice(&scalar)).unwrap();
+        let new = P256Secret::from_slice(&scalar).unwrap();
+        assert_eq!(
+            new.public_key().to_encoded_point(false).as_bytes(),
+            old.public_key().to_encoded_point(false).as_bytes()
+        );
+
+        // 2) ES256 signature bytes (the VAPID JWT tail)
+        let signing = p256::ecdsa::SigningKey::from(&new);
+        let s: p256::ecdsa::Signature = Signer::sign(&signing, b"ardoise-vapid-test");
+        let s = s.normalize_s().unwrap_or(s);
+        assert_eq!(
+            b64url().encode(s.to_bytes().as_slice()),
+            b64url().encode(&s.to_bytes()[..])
+        );
+
+        // 3) AES-128-GCM key, nonce and ciphertext for fixed inputs
+        let cek = [3u8; 16];
+        let nonce = [5u8; 12];
+        let pt = b"ardoise-payload\x02";
+        let c_old = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&cek));
+        let c_new = Aes128Gcm::new_from_slice(&cek).unwrap();
+        let n = Nonce::from_slice(&nonce);
+        let ct_old = c_old.encrypt(n, pt.as_slice()).unwrap();
+        let ct_new = c_new.encrypt(&nonce.into(), pt.as_slice()).unwrap();
+        assert_eq!(ct_old, ct_new);
+        assert_eq!(ct_new.len(), pt.len() + 16); // GCM tag
     }
 }

@@ -42,6 +42,17 @@
 12. [ ] Suivi des dons : `curl -X POST .../api/v1/system/stats/donations -H "X-API-Key: <mdp>" -d '{"amount": 12.5}'` (par mois).
 13. [ ] Futurs (hors scope v1) : bridge push natif (@capacitor/push-notifications), interception BACK pour les dialogs, objectifs de barres modifiables server-side.
 
+## Warnings Rust (pushmod) — nettoyés
+- Les 8 warnings venaient de `generic-array 0.14.9`, qui marque tout son crate `deprecated(note = "please upgrade to generic-array 1.x")` : chaque chemin vers `GenericArray` (import, `clone_from_slice`, `from_slice`, `as_slice`) déclenche le lint.
+- Choix : garder p256 0.13 / aes-gcm 0.10 (monter la pile crypto pour un lint ferait bouger le codage push RFC 8291/8188, déjà validé contre FCM) et écrire les mêmes opérations avec les formes non dépréciées :
+  - `SecretKey::from_bytes(&GenericArray::clone_from_slice(..))` → `SecretKey::from_slice(..)` (`random_p256`, `vapid_secret`)
+  - `Aes128Gcm::new(Key::<_>::from_slice(&cek))` → `Aes128Gcm::new_from_slice(&cek)` (`KeyInit` de crypto-common)
+  - `cipher.encrypt(Nonce::from_slice(&nonce), ..)` → `let nonce_arr = nonce.into();` (`impl From<[T; N]>` de generic-array, type inféré par `encrypt`)
+  - `sig.to_bytes().as_slice()` → `&sig.to_bytes()[..]`
+  - imports `GenericArray`, `Key`, `Nonce` supprimés du haut du fichier
+- Garde-fou ajouté : `crypto_api_swap_is_byte_identical` dans `pushmod.rs` — ancien et nouvel appel dans le même test, `#[allow(deprecated)]` sur la forme ancienne : clé publique P-256 identique, signature ES256 base64url identique, chiffré AES-128-GCM identique octet pour octet, longueur = clair + 16 (tag). Le module push n'a aucun autre test de chiffrement : sans ce test, une montée de crate aurait cassé FCM en silence.
+- Noms non snake_case dans les tests de `main.rs` (`bodyA/tokenA/bodyB/tokenB`) renommés en `body_a/token_a/...` : les 6 derniers warnings du build de test disparaissent. Build de prod et build de test : 0 warning, 30/30 tests.
+
 ## Double clé + capacité (2e itération)
 - **Rust** : `APP_KEY` (env, clé publique embarquée dans l'app) en plus de `API_KEY` (owner/admin). Le middleware accepte les deux ; l'endpoint admin `POST /system/stats/donations` EXIGE la clé owner (403 avec la clé app). Groupes : protection par jeton groupe inchangée (la clé instance/app est juste la porte d'entrée). Test dédié `app_key_grants_app_access_but_never_admin` (29/29 cargo).
 - **Capacité** : `users_capacity = dons × capacity_users / capacity_donations` (défauts 80000 / 12 €), colonnes `server_meta` ajustables. Panneau : « Utilisateurs du mois » / « capacité 83 333 (financée par les dons) » ; à 0 € : « capacité 0 — les dons financent la capacité ».
