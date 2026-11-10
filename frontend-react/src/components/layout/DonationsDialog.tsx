@@ -36,14 +36,21 @@ export async function openDonation(url = DONATION_URL): Promise<void> {
  */
 function PayPalMark({ className = 'size-5' }: { className?: string }) {
   return (
-    <svg viewBox="0 0 24 24" className={className} aria-hidden="true" fill="none">
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
       <g transform="skewX(-9)">
-        <g opacity="0.55">
-          <path d="M11.5 5.5h4.2a4.6 4.6 0 0 1 0 9.2h-3v5.8" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-        </g>
-        <g>
-          <path d="M6.5 3.5h4.2a4.6 4.6 0 0 1 0 9.2h-3v6.8" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-        </g>
+        {/* back P, 55%: the brand's two-tone overlap */}
+        <path
+          fill="currentColor"
+          fillOpacity="0.55"
+          fillRule="evenodd"
+          d="M10.5 3H15.5A5.2 5.2 0 0 1 15.5 13.4H13.7V20.5H10.5ZM13.7 5.6H15.5A2.8 2.8 0 0 1 15.5 11.2H13.7Z"
+        />
+        {/* front P, full strength */}
+        <path
+          fill="currentColor"
+          fillRule="evenodd"
+          d="M5.5 3H10.5A5.2 5.2 0 0 1 10.5 13.4H8.7V20.5H5.5ZM8.7 5.6H10.5A2.8 2.8 0 0 1 10.5 11.2H8.7Z"
+        />
       </g>
     </svg>
   )
