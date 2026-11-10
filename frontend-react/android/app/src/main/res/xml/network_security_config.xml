@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- By default (API 28+) Android blocks cleartext HTTP from native code.
+     The Capacitor native HTTP bridge is used for the app's API calls, and the
+     DEVELOPMENT/test server is plain HTTP on the host (10.0.2.2 as seen from
+     the emulator). Cleartext is permitted ONLY for that emulator alias —
+     production traffic (https://Ardoise.ouiouibaguette.fr) stays encrypted
+     regardless. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

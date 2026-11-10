@@ -1,6 +1,7 @@
 # Node
 node_modules/
 frontend-react/dist/
+dist/
 frontend-react/dev-dist/
 *.tsbuildinfo
 
@@ -17,6 +18,7 @@ rust/target/
 # Env / secrets
 .env
 backend/.env
+frontend-react/android/key.properties
 
 # OS
 .DS_Store

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mode sombre : meme definition que values/styles.xml, avec un fond de
+         fenetre sombre (oklch(0.145 0 0) de l'app) pour que la bande sous la
+         barre de statut soit invisible. -->
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <!-- Icones de la barre de statut claires (horloge lisible sur la bande sombre). -->
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
