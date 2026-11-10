@@ -124,6 +124,7 @@ pub struct RegisterRequest {
 pub struct GroupOut {
     pub group_id: String,
     pub share_code: String,
+    pub group_token: String,
     pub server_generation: String,
 }
 
