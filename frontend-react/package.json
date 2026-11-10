@@ -15,6 +15,7 @@
     "build:mobile:prod": "VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 VITE_APP_KEY=XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U tsc -b && VITE_API_URL=https://Ardoise.ouiouibaguette.fr/api/v1 VITE_APP_KEY=XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U vite build && cap sync android"
   },
   "dependencies": {
+    "@capacitor/browser": "^8.0.5",
     "@capacitor/core": "^8.6.0",
     "@capacitor/status-bar": "^8.0.4",
     "@fontsource-variable/lexend": "^5.2.11",

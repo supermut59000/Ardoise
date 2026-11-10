@@ -9,7 +9,7 @@ vi.mock('@/sync/client', () => ({
   SyncError: class SyncError extends Error {},
 }))
 import { getStats } from '@/sync/client'
-import { DonationsDialog, monthLabel, barPct } from './DonationsDialog'
+import { DonationsDialog, monthLabel, barPct, openDonation, DONATION_URL } from './DonationsDialog'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -76,8 +76,19 @@ describe('DonationsDialog', () => {
     expect(text).toContain('12,50') // formatCents(1250)
     expect(text).toContain('50,00') // formatCents(5000)
     expect(text).toContain('Dons de juillet 2026')
-    // The CTA is hidden until a donation URL is configured.
-    expect(text).toContain('bientot')
+    // PayPal CTA is configured: the button and the handle are visible.
+    expect(text).toContain('Faire un don')
+    expect(text).toContain('paypal.me/wiwibaguette')
+    expect(text).not.toContain('bientot')
+  })
+
+  it('opens the PayPal page in a new tab on the web build', async () => {
+    const open = vi.fn()
+    vi.stubGlobal('open', open)
+    await openDonation()
+    expect(open).toHaveBeenCalledWith(DONATION_URL, '_blank', 'noopener')
+    expect(DONATION_URL).toBe('https://paypal.me/wiwibaguette')
+    vi.unstubAllGlobals()
   })
 
   it('degrades to a hint when the endpoint is missing (null)', async () => {

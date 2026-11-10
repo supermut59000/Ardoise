@@ -31,6 +31,12 @@
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --ring: oklch(0.54 0.2 265);
+  /* PayPal partner brand (donation CTA only). Kept out of --primary so the
+     app stays indigo and the button is recognisably PayPal. Same values in
+     light and dark: it is a third-party logo colour, not an app colour. */
+  --paypal: oklch(0.532 0.143 247.9);
+  --paypal-deep: oklch(0.347 0.153 261.3);
+  --paypal-foreground: oklch(0.99 0 0);
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -91,6 +97,9 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-paypal: var(--paypal);
+  --color-paypal-deep: var(--paypal-deep);
+  --color-paypal-foreground: var(--paypal-foreground);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);

@@ -19,7 +19,15 @@ After=network-online.target
 [Service]
 User=mathis
 WorkingDirectory=/home/mathis/Ardoise
+# API_KEY = owner key (admin: donations counter). APP_KEY = public key shipped
+# inside the APK: normal app access, group data still gated by the per-group
+# token, and the server REFUSES it on admin routes (403). Both read by
+# require_api_key; APP_KEY empty = feature off (only the owner key works).
 Environment=API_KEY=<API_KEY>
+Environment=APP_KEY=<APP_KEY>
+# CORS_ORIGINS: the Capacitor WebView serves the app from https://localhost,
+# so that origin must be allowed or the live SSE stream falls back to polling.
+Environment=CORS_ORIGINS=http://localhost:3060,https://localhost
 Environment=PORT=8001
 Environment=DATA_FILE=/home/mathis/ardoise-data/ardoise.db
 # Push (VAPID): empty key = push disabled, endpoints answer 503, sync works.

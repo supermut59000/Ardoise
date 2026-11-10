@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Heart, HandCoins, Users } from 'lucide-react'
+import { Capacitor } from '@capacitor/core'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { getStats, SyncError, type AppStats } from '@/sync/client'
@@ -7,10 +8,46 @@ import { promptForApiKey, AUTH_SUCCESS_EVENT } from '@/lib/auth'
 import { formatCents } from '@/lib/format'
 
 /**
- * Donation link (Ko-fi, Liberapay, ...). Empty = the CTA button is hidden and
- * the panel only shows the numbers. Set it here or move it server-side later.
+ * Donation link. Empty string = the CTA is hidden and the panel only shows
+ * the numbers.
  */
-const DONATION_URL = ''
+export const DONATION_URL = 'https://paypal.me/wiwibaguette'
+
+/**
+ * Open the donation page outside the app.
+ * Native (Android): Chrome Custom Tab via @capacitor/browser — a real browser
+ * tab, so the PayPal login works and the app keeps its own session.
+ * Web: plain new tab. window.open alone would be swallowed by the WebView.
+ */
+export async function openDonation(url = DONATION_URL): Promise<void> {
+  if (!url) return
+  if (Capacitor.isNativePlatform()) {
+    const { Browser } = await import('@capacitor/browser')
+    await Browser.open({ url, presentationStyle: 'popover' })
+    return
+  }
+  window.open(url, '_blank', 'noopener')
+}
+
+/**
+ * PayPal's overlapping-"P" mark, drawn with strokes so it inherits the button
+ * colour (currentColor) instead of carrying hardcoded hex values. Front P is
+ * full strength, back P at 55% — the brand's two-tone reading.
+ */
+function PayPalMark({ className = 'size-5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true" fill="none">
+      <g transform="skewX(-9)">
+        <g opacity="0.55">
+          <path d="M11.5 5.5h4.2a4.6 4.6 0 0 1 0 9.2h-3v5.8" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+        <g>
+          <path d="M6.5 3.5h4.2a4.6 4.6 0 0 1 0 9.2h-3v6.8" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      </g>
+    </svg>
+  )
+}
 
 interface Props {
   open: boolean
@@ -147,12 +184,19 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
               />
             </div>
             {DONATION_URL ? (
-              <Button
-                className="w-full"
-                onClick={() => window.open(DONATION_URL, '_blank', 'noopener')}
-              >
-                <Heart className="size-4" /> Faire un don
-              </Button>
+              <div className="flex flex-col gap-1.5">
+                <Button
+                  className="w-full gap-2 bg-paypal text-paypal-foreground hover:bg-paypal-deep"
+                  onClick={() => void openDonation()}
+                >
+                  <PayPalMark />
+                  <span>Faire un don</span>
+                  <span className="ml-auto text-xs font-normal italic opacity-90">PayPal</span>
+                </Button>
+                <p className="text-center text-[11px] text-muted-foreground">
+                  paypal.me/wiwibaguette — 12 €/mois couvre deja ~80 000 utilisateurs.
+                </p>
+              </div>
             ) : (
               <p className="text-center text-xs text-muted-foreground">
                 Le lien de don arrive bientot.

@@ -35,9 +35,33 @@
 5. [x] Build mobile test (VITE_API_URL=http://10.0.2.2:8065/api/v1) + backend local (API_KEY=localtest, DB /tmp/ardoise-mobile.db)
 6. [x] Émulateur Android 14 (1080x2400) : E2E complet — création groupe, partage → 401 → mot de passe localtest → enregistré (QR 98KA62J4), panneau Dons light+dark avec vraies données (2 users / 12,50 €), heartbeat vérifié côté DB. Captures /tmp/ardoise-test/14-*.
 7. [x] Émulateur Android 16 (1080x1920) : E2E complet — même parcours, 3e groupe enregistré, panneau Dons light+dark (3 users / 12,50 €), edge-to-edge OK les deux modes. Captures /tmp/ardoise-test/16-*.
-8. [ ] Build prod + AAB signé + vérifs aapt2/apksigner (en cours)
-9. [ ] Commits (backend, frontend, app) — WIP du user déjà dirty : ne committer QUE mes fichiers
-10. [ ] Déploiement serveur (à faire quand `pi` est joignable) + CORS_ORIGINS https://localhost pour le SSE temps réel (sinon fallback polling 20 s, l'app fonctionne quand même)
+8. [x] Build prod + AAB signé : `dist/Ardoise-v1.0.0.aab` (Play Store) + `dist/Ardoise-v1.0.0.apk` (sideload). Vérifs : aapt2 badging (fr.ouiouibaguette.ardoise, versionCode 1, 1.0.0, targetSdk 36), apksigner APK = SHA-256 F2:18:67:B6… (keystore Ardoise), URL prod `https://Ardoise.ouiouibaguette.fr/api/v1` confirmée dans le bundle AAB. (apksigner ne vérifie pas le format .aab lui-même — même signingConfig que l'APK.)
+9. [x] Commits : 5ccebf1 (rust), eea24ab (frontend), 9f46e2f (android + PROGRESS.md). WIP du user non touché.
+10. [ ] **À faire quand `pi` est joignable** : `git push origin master` + `sh scripts/deploy.sh` sur le serveur → l'UI Dons s'allume sur la prod (l'app dégrade proprement d'ici là : « Stats indisponibles »). Penser à ajouter `https://localhost` dans `CORS_ORIGINS` du service pour le SSE temps réel dans l'app (sinon fallback polling 20 s, ça marche quand même).
+11. [ ] Choisir le lien de don (Ko-fi/Liberapay…) → constante `DONATION_URL` dans `DonationsDialog.tsx` (bouton « Faire un don ») — ou le mettre server-side.
+12. [ ] Suivi des dons : `curl -X POST .../api/v1/system/stats/donations -H "X-API-Key: <mdp>" -d '{"amount": 12.5}'` (par mois).
+13. [ ] Futurs (hors scope v1) : bridge push natif (@capacitor/push-notifications), interception BACK pour les dialogs, objectifs de barres modifiables server-side.
+
+## Double clé + capacité (2e itération)
+- **Rust** : `APP_KEY` (env, clé publique embarquée dans l'app) en plus de `API_KEY` (owner/admin). Le middleware accepte les deux ; l'endpoint admin `POST /system/stats/donations` EXIGE la clé owner (403 avec la clé app). Groupes : protection par jeton groupe inchangée (la clé instance/app est juste la porte d'entrée). Test dédié `app_key_grants_app_access_but_never_admin` (29/29 cargo).
+- **Capacité** : `users_capacity = dons × capacity_users / capacity_donations` (défauts 80000 / 12 €), colonnes `server_meta` ajustables. Panneau : « Utilisateurs du mois » / « capacité 83 333 (financée par les dons) » ; à 0 € : « capacité 0 — les dons financent la capacité ».
+- **Front** : `VITE_APP_KEY` embarquée au build (scripts npm). Priorité : clé saisie par l'utilisateur > clé embarquée. E2E vérifié SANS mot de passe : install → groupe → partage → QR immédiat (groups:1, heartbeat:1 côté serveur), panneau Dons OK.
+- **Clé prod APP_KEY** (dans le AAB + à mettre dans l'env du serveur) : `XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U` (semi-publique par design : dans l'APK, permissions limitées — pas d'admin).
+- AAB/APK rebuildés avec tout : `dist/Ardoise-v1.0.0.{aab,apk}` (v1.0.0, signature F2:18:67:B6…, clé prod confirmée dans le bundle).
+- Commit : 28f6fdb.
+
+## État final
+- Backend : 29/29 tests cargo. Frontend : 194/194 vitest, tsc + oxlint propres.
+- App : E2E vérifiée Android 14 + 16, AVEC et SANS mot de passe (clé embarquée), panneau Dons light+dark avec capacité. Captures : /tmp/ardoise-test/.
+- **Déploiement serveur (à faire sur la box quand elle est joignable)** :
+  1. `git pull` (les 4 commits : 5ccebf1, eea24ab, 9f46e2f, 28f6fdb)
+  2. Dans l'unité systemd ardoise (ou .env) ajouter : `APP_KEY=XoVljrpXFF007MwJd7JVQIa4DT-7un0UjIq1ssBPn-U` et `CORS_ORIGINS=http://localhost:3060,http://localhost:8065,https://localhost` (Rust lit CORS_ORIGINS, pas BACKEND_CORS_ORIGINS)
+  3. `sh scripts/deploy.sh` (rebuild frontend + binaire + restart)
+  4. Vérif : `curl -H "X-API-Key: $APP_KEY" https://Ardoise.ouiouibaguette.fr/api/v1/system/stats` → JSON (pas le HTML de la SPA)
+  5. AAB : `dist/Ardoise-v1.0.0.aab` → Play Console (test interne → production) ; APK sideload : `dist/Ardoise-v1.0.0.apk`.
+  6. Chaque mois : `curl -X POST .../api/v1/system/stats/donations -H "X-API-Key: <API_KEY owner>" -d '{"amount": <total>}'`
+- **Quotas : vérifié, il n'y en a AUCUN en Rust.** `MAX_GROUPS_PER_KEY` / `MAX_OPS_PER_GROUP` / `MAX_WRITES_PER_MIN` / `MAX_SSE_PER_KEY` sont lus depuis l'env dans `Config` mais **jamais utilisés** (0 call site, grep `cfg.max_` = 0) : c'est du vestige du design FastAPI, ni web ni mobile ne sont limités. Ma mise en garde précédente (SSE partagé à 20) était fausse — la clé app partagée n'a donc aucun effet quota. Seule limite réelle du backend : `MAX_STREAM_GROUPS = 50` (nb de groupes qu UNE connexion SSE peut ecouter) et le canal broadcast de 64 messages par groupe (un client tres lent est desynchronise, pas bloque).
+- Bouton don : `DONATION_URL = https://paypal.me/wiwibaguette`, style `bg-paypal` (tokens `--paypal` / `--paypal-deep` / `--paypal-foreground` dans index.css, meme valeur light+dark : couleur de marque tiers, pas une couleur d'app). Ouverture via `@capacitor/browser` (Chrome Custom Tab) en natif, `window.open` sur le web — `window.open` seul est avale par la WebView.
 
 ## Notes de test (astuces) 
 - Radix dropdown : tap synthétique rapide = ouverture+fermeture instantanée (pointerup avant montage) ; utiliser un DRAG lent `input swipe X Y X Y+70 900` qui finit DANS le menu, puis taps normaux sur les items (coordonnées via `uiautomator dump`).
