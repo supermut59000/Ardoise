@@ -33,6 +33,7 @@ use crate::wire::OperationWire;
 pub struct Group {
     pub id: String,
     pub share_code: String,
+    pub group_token: String,
 }
 
 #[derive(Clone)]
@@ -51,11 +52,44 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Generate a per-group access token: sk_g_ + 32 random bytes base64url-encoded.
+/// Used as X-Group-Token header for group-level authorization.
+pub fn generate_group_token() -> String {
+    use base64::Engine;
+    let mut buf = [0u8; 32];
+    use rand::Rng;
+    rand::thread_rng().fill(&mut buf);
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf);
+    format!("sk_g_{encoded}")
+}
+
 pub fn generate_code() -> String {
     let mut rng = OsRng;
     (0..8)
         .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
         .collect()
+}
+
+/// Current month as 'YYYY-MM' in UTC — a fixed boundary so the counter does
+/// not drift with the server's timezone or DST changes.
+pub fn current_month() -> String {
+    let days = (now_ms() / 1_000) / 86_400;
+    let (y, m) = days_to_ym(days);
+    format!("{y:04}-{m:02}")
+}
+
+/// Days since the civil epoch (1970-01-01) to (year, month). Howard Hinnant's
+/// civil-from-days algorithm; no chrono dependency for a two-field answer.
+fn days_to_ym(days: i64) -> (i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m)
 }
 
 const READERS: usize = 8;
@@ -189,7 +223,8 @@ pub fn open(path: &str) -> Result<Db> {
         CREATE TABLE IF NOT EXISTS groups (
             id TEXT PRIMARY KEY,
             share_code TEXT NOT NULL,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            group_token TEXT NOT NULL DEFAULT ''
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ix_groups_share_code ON groups (share_code);
         CREATE TABLE IF NOT EXISTS operations (
@@ -220,6 +255,15 @@ pub fn open(path: &str) -> Result<Db> {
         CREATE TABLE IF NOT EXISTS server_meta (
             id INTEGER PRIMARY KEY,
             generation TEXT NOT NULL
+        );
+        -- Monthly-active counter (option B): one row per
+        -- (month, group). Inserted on the first authenticated group request
+        -- of the month; the steady state is a single PK probe on a reader.
+        CREATE TABLE IF NOT EXISTS mau_heartbeat (
+            month TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            first_seen INTEGER NOT NULL,
+            PRIMARY KEY (month, group_id)
         );",
     )?;
     // Seed the server generation once at startup so /sync reads it on the
@@ -228,6 +272,52 @@ pub fn open(path: &str) -> Result<Db> {
         "INSERT OR IGNORE INTO server_meta (id, generation) VALUES (1, ?1)",
         params![uuid::Uuid::new_v4().to_string()],
     )?;
+    // Migration: pre-zero-trust databases have the groups table WITHOUT the
+    // group_token column (CREATE TABLE IF NOT EXISTS is a no-op on it).
+    let has_token_col: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('groups') WHERE name = 'group_token'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_token_col == 0 {
+        conn.execute_batch("ALTER TABLE groups ADD COLUMN group_token TEXT NOT NULL DEFAULT ''")?;
+    }
+    // Migration: server_meta gains the donations-panel columns the same way
+    // (idempotent per column).
+    for (column, definition) in [
+        ("users_goal", "INTEGER NOT NULL DEFAULT 100"),
+        ("donations", "REAL NOT NULL DEFAULT 0"),
+        ("donations_goal", "REAL NOT NULL DEFAULT 50"),
+        ("donations_month", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let has: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('server_meta') WHERE name = ?1",
+                params![column],
+                |r| r.get(0),
+            )
+            .unwrap_or(1); // a fresh DB already has the column via schema
+        if has == 0 {
+            conn.execute_batch(&format!(
+                "ALTER TABLE server_meta ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    // One-time backfill: a legacy group with token '' matches nothing, so mint
+    // it a token; devices pick it up on their next re-register (403 recovery).
+    let legacy_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM groups WHERE group_token = ''")?;
+        let ids: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        ids
+    };
+    for id in legacy_ids {
+        conn.execute(
+            "UPDATE groups SET group_token = ?1 WHERE id = ?2",
+            params![generate_group_token(), id],
+        )?;
+    }
     // Read-only pool: WAL serves these alongside the single writer.
     let readers: Vec<Arc<Mutex<Connection>>> = (0..READERS)
         .map(|_| {
@@ -313,16 +403,110 @@ impl Db {
         self.with_reader(|c| { c.execute_batch("SELECT 1")?; Ok(()) }).await.is_ok()
     }
 
-    pub async fn get_group(&self, id: &str) -> Result<Option<Group>> {
+    /// Record this group's presence for the current month (MAU heartbeat).
+    /// Fast path: already counted this month -> ONE PK probe on a reader, no
+    /// write at all (the fsync-free steady state the writer batcher protects).
+    /// Slow path: first sight of the month -> one INSERT OR IGNORE through
+    /// the batcher (OR IGNORE absorbs the race between two concurrent polls).
+    pub async fn heartbeat(&self, group_id: &str) {
+        let gid = group_id.to_string();
+        let month = current_month();
+        let seen: bool = self
+            .with_reader(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM mau_heartbeat WHERE month = ?1 AND group_id = ?2",
+                        params![month, &gid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .is_ok())
+            })
+            .await
+            .unwrap_or(false);
+        if seen {
+            return;
+        }
+        let _ = self
+            .with_writer(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mau_heartbeat (month, group_id, first_seen) VALUES (?1, ?2, ?3)",
+                    params![month, gid, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Distinct groups seen in the current month (the "utilisateurs" bar).
+    pub async fn monthly_users(&self) -> Result<u64> {
+        let month = current_month();
         self.with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id, share_code FROM groups WHERE id = ?1",
-                    params![id],
-                    |r| Ok(Group { id: r.get(0)?, share_code: r.get(1)? }),
-                )
-                .ok())
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mau_heartbeat WHERE month = ?1",
+                params![month],
+                |r| r.get(0),
+            )?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    /// (users_goal, donations, donations_goal, donations_month) from the
+    /// single server_meta row.
+    pub async fn stats_meta(&self) -> Result<(i64, f64, f64, String)> {
+        self.with_reader(|conn| {
+            let (ug, d, dg, dm): (i64, f64, f64, String) = conn.query_row(
+                "SELECT users_goal, donations, donations_goal, donations_month FROM server_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            Ok((ug, d, dg, dm))
+        })
+        .await
+    }
+
+    /// Admin: set the month's donation total (manual, owner-maintained).
+    pub async fn set_donations(&self, amount: f64, month: &str) -> Result<()> {
+        let month = month.to_string();
+        self.with_writer(move |conn| {
+            conn.execute(
+                "UPDATE server_meta SET donations = ?1, donations_month = ?2 WHERE id = 1",
+                params![amount, month],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_group(&self, id: &str) -> Result<Option<Group>> {
+        self.with_reader(|conn| self.group_from_row(conn, "SELECT id, share_code, group_token FROM groups WHERE id = ?1", params![id])).await
+    }
+
+    /// Get group by ID and verify its group_token matches.
+    /// Returns Some(group) if the group exists AND the token matches.
+    /// Returns None if the group doesn't exist.
+    /// Returns Err if there's a query error.
+    pub async fn verify_group_token(&self, id: &str, token: &str) -> Result<Option<Group>> {
+        let id = id.to_string();
+        let token = token.to_string();
+        self.with_reader(move |conn| {
+            match conn.query_row(
+                "SELECT id, share_code, group_token FROM groups WHERE id = ?1",
+                params![id],
+                |r| Ok(Group { id: r.get(0)?, share_code: r.get(1)?, group_token: r.get(2)? }),
+            ) {
+                Ok(g) if g.group_token == token => Ok(Some(g)),
+                Ok(_g) => Ok(None), // group exists but token doesn't match
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("query error: {e}")),
+            }
         }).await
+    }
+
+    fn group_from_row(&self, conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Option<Group>> {
+        Ok(conn.query_row(sql, params, |r| {
+            Ok(Group { id: r.get(0)?, share_code: r.get(1)?, group_token: r.get(2)? })
+        }).ok())
     }
 
     /// Idempotent register; retry on the astronomically unlikely code collision.
@@ -340,11 +524,12 @@ impl Db {
                     |r| r.get(0),
                 )?;
                 if taken == 0 {
+                    let token = generate_group_token();
                     conn.execute(
-                        "INSERT INTO groups (id, share_code, created_at) VALUES (?1, ?2, ?3)",
-                        params![id, code, now_ms()],
+                        "INSERT INTO groups (id, share_code, created_at, group_token) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, code, now_ms(), token],
                     )?;
-                    return Ok(Group { id, share_code: code });
+                    return Ok(Group { id, share_code: code, group_token: token });
                 }
             }
             anyhow::bail!("Could not allocate a unique share code")
@@ -356,9 +541,9 @@ impl Db {
         self.with_reader(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, share_code FROM groups WHERE share_code = ?1",
+                    "SELECT id, share_code, group_token FROM groups WHERE share_code = ?1",
                     params![code.to_uppercase()],
-                    |r| Ok(Group { id: r.get(0)?, share_code: r.get(1)? }),
+                    |r| Ok(Group { id: r.get(0)?, share_code: r.get(1)?, group_token: r.get(2)? }),
                 )
                 .ok())
         }).await
@@ -594,6 +779,44 @@ impl Db {
 mod tests {
     use super::*;
 
+    #[test]
+    fn days_to_ym_matches_known_dates() {
+        assert_eq!(days_to_ym(0), (1970, 1)); // 1970-01-01
+        assert_eq!(days_to_ym(19_723), (2024, 1)); // 2024-01-01
+        assert_eq!(days_to_ym(19_782), (2024, 2)); // 2024-02-29 (leap day)
+        assert_eq!(days_to_ym(20_454), (2026, 1)); // 2026-01-01
+        assert_eq!(days_to_ym(20_635), (2026, 7)); // 2026-07-01
+        // Year boundary lands on the new year's month, not December's.
+        assert_eq!(days_to_ym(20_453), (2025, 12)); // 2025-12-31
+    }
+
+    #[test]
+    fn current_month_has_expected_shape() {
+        let m = current_month();
+        assert_eq!(m.len(), 7, "'YYYY-MM'");
+        assert!(m.as_bytes()[4] == b'-', "dash at position 4");
+        let y: i64 = m[..4].parse().unwrap();
+        assert!(y >= 2024, "sanity: {m}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_counts_each_group_once_per_month() {
+        let p = tmp_path("heartbeat");
+        let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        db.heartbeat("gA").await;
+        db.heartbeat("gA").await; // duplicate: no second row
+        db.heartbeat("gB").await;
+        assert_eq!(db.monthly_users().await.unwrap(), 2);
+        let (ug, d, dg, dm) = db.stats_meta().await.unwrap();
+        assert_eq!((ug, d, dg, dm), (100, 0.0, 50.0, String::new()));
+        db.set_donations(12.5, "2026-07").await.unwrap();
+        let (_, d, _, dm) = db.stats_meta().await.unwrap();
+        assert_eq!(d, 12.5);
+        assert_eq!(dm, "2026-07");
+        let _ = std::fs::remove_file(&p);
+    }
+
     fn op(op_id: &str, lamport: u64) -> OperationWire {
         OperationWire {
             op_id: op_id.into(),
@@ -610,6 +833,31 @@ mod tests {
 
     fn tmp_path(tag: &str) -> String {
         format!("/tmp/ardoise-dbtest-{}-{}.db", std::process::id(), tag)
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_db_without_group_token() {
+        let p = tmp_path("legacy");
+        let _ = std::fs::remove_file(&p);
+        // Pre-zero-trust schema: groups WITHOUT the group_token column.
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE groups (id TEXT PRIMARY KEY, share_code TEXT NOT NULL, created_at INTEGER NOT NULL);\n\
+                 INSERT INTO groups (id, share_code, created_at) VALUES ('legacy-g', 'ABCD1234', 1);",
+            )
+            .unwrap();
+        }
+        let db = open(&p).unwrap();
+        let g = db
+            .get_group("legacy-g")
+            .await
+            .unwrap()
+            .expect("legacy group survives migration");
+        assert!(g.group_token.starts_with("sk_g_"), "legacy group gets a backfilled token");
+        let fresh = db.register_group("fresh-g").await.unwrap();
+        assert_ne!(fresh.group_token, g.group_token, "each group has its own token");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[tokio::test]

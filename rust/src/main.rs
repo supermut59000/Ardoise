@@ -68,6 +68,11 @@ pub struct Config {
     pub data_file: String,
     pub static_dir: String,
     pub version: String,
+    // Quota limits
+    pub max_groups_per_key: u64,
+    pub max_ops_per_group: u64,
+    pub max_writes_per_min: u64,
+    pub max_sse_per_key: u64,
 }
 
 #[derive(Clone)]
@@ -93,6 +98,10 @@ fn load_config() -> Config {
         data_file: env("DATA_FILE", "ardoise.db").into(),
         static_dir: env("STATIC_DIR", "frontend-react/dist").into(),
         version: "0.1.0".into(),
+        max_groups_per_key: env("MAX_GROUPS_PER_KEY", "100").parse().unwrap_or(100),
+        max_ops_per_group: env("MAX_OPS_PER_GROUP", "500000").parse().unwrap_or(500_000),
+        max_writes_per_min: env("MAX_WRITES_PER_MIN", "60").parse().unwrap_or(60),
+        max_sse_per_key: env("MAX_SSE_PER_KEY", "20").parse().unwrap_or(20),
     }
 }
 
@@ -126,7 +135,7 @@ async fn ping() -> Json<Value> {
 }
 
 /// Shared instance password gate (X-API-Key). No-op when API_KEY is unset.
-async fn require_api_key(st: &AppState, headers: axum::http::HeaderMap) -> Result<(), Response> {
+async fn require_api_key(st: &AppState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
     if st.cfg.api_key.is_empty() {
         return Ok(());
     }
@@ -143,6 +152,68 @@ async fn auth_check() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
+/// Group-level gate: in production the caller must present the group's token.
+/// `g` was already fetched for the 404 check, so the token is compared in
+/// memory — one read query per request instead of two.
+async fn check_group_token(st: &AppState, g: &db::Group, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    if st.cfg.api_key.is_empty() {
+        return Ok(());
+    }
+    let Some(token) = headers.get("x-group-token").and_then(|v| v.to_str().ok()).map(|s| s.to_string()) else {
+        return Err(detail(StatusCode::FORBIDDEN, "Jeton de groupe requis"));
+    };
+    if token != g.group_token {
+        return Err(detail(StatusCode::FORBIDDEN, "Jeton de groupe invalide"));
+    }
+    // MAU heartbeat: one PK probe on a reader once the group is counted for
+    // the month (steady state), one batched write on first sight of the month.
+    // Never blocks the response on anything but that once-per-month write.
+    st.db.heartbeat(&g.id).await;
+    Ok(())
+}
+
+/// Donations panel: monthly active groups + owner-maintained donation total.
+/// Read-only, API-key gated like the rest of /api/v1 — the numbers are meant
+/// to be transparent, but the gate keeps anonymous scraping off the box.
+async fn system_stats(State(st): State<AppState>) -> Json<Value> {
+    let users = st.db.monthly_users().await.unwrap_or(0);
+    let (users_goal, donations, donations_goal, donations_month) = st
+        .db
+        .stats_meta()
+        .await
+        .unwrap_or((100, 0.0, 50.0, String::new()));
+    Json(json!({
+        "month": db::current_month(),
+        "monthly_users": users,
+        "users_goal": users_goal,
+        "monthly_donations": donations,
+        "donations_goal": donations_goal,
+        "donations_month": donations_month,
+        "currency": "EUR",
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct DonationsBody {
+    amount: f64,
+    #[serde(default)]
+    month: Option<String>,
+}
+
+/// Owner-maintained: set this month's donation total (bar target/actual in
+/// the app's settings panel). Behind the instance password.
+async fn set_donations(State(st): State<AppState>, Json(body): Json<DonationsBody>) -> Result<Json<Value>, Response> {
+    if body.amount < 0.0 {
+        return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "amount: >= 0"));
+    }
+    let month = body.month.clone().unwrap_or_else(db::current_month);
+    st.db
+        .set_donations(body.amount, &month)
+        .await
+        .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "status": "ok", "amount": body.amount, "month": month })))
+}
+
 // --- handlers: groups ---
 
 async fn group_out(st: &AppState, g: &db::Group) -> Result<Json<GroupOut>, Response> {
@@ -150,6 +221,7 @@ async fn group_out(st: &AppState, g: &db::Group) -> Result<Json<GroupOut>, Respo
     Ok(Json(GroupOut {
         group_id: g.id.clone(),
         share_code: g.share_code.clone(),
+        group_token: g.group_token.clone(),
         server_generation: gen,
     }))
 }
@@ -184,11 +256,15 @@ async fn resolve_code(
 async fn get_group(
     State(st): State<AppState>,
     Path(group_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<GroupOut>, Response> {
-    match st.db.get_group(&group_id).await.map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
-        Some(g) => group_out(&st, &g).await,
-        None => Err(detail(StatusCode::NOT_FOUND, "Groupe non enregistre")),
-    }
+    // Always check group existence
+    let g = st.db.get_group(&group_id).await.map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(g) = g else {
+        return Err(detail(StatusCode::NOT_FOUND, "Groupe non enregistre"));
+    };
+    check_group_token(&st, &g, &headers).await?;
+    group_out(&st, &g).await
 }
 
 // --- handlers: sync ---
@@ -198,11 +274,17 @@ async fn get_group(
 async fn push_ops(
     State(st): State<AppState>,
     Path(group_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<PushRequest>,
 ) -> Result<Json<PushResponse>, Response> {
-    if st.db.get_group(&group_id).await.map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.is_none() {
-        return Err(detail(StatusCode::NOT_FOUND, "Groupe non enregistre"));
-    }
+    // Always check group existence
+    let g = st
+        .db
+        .get_group(&group_id)
+        .await
+        .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| detail(StatusCode::NOT_FOUND, "Groupe non enregistre"))?;
+    check_group_token(&st, &g, &headers).await?;
     for o in &body.ops {
         if let Err(msg) = o.validate() {
             return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, msg));
@@ -239,14 +321,20 @@ async fn push_ops(
 async fn sync_ops(
     State(st): State<AppState>,
     Path(group_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, Response> {
     if body.since < 0 {
         return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "since: >= 0"));
     }
-    if st.db.get_group(&group_id).await.map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.is_none() {
-        return Err(detail(StatusCode::NOT_FOUND, "Groupe non enregistre"));
-    }
+    // Always check group existence
+    let g = st
+        .db
+        .get_group(&group_id)
+        .await
+        .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| detail(StatusCode::NOT_FOUND, "Groupe non enregistre"))?;
+    check_group_token(&st, &g, &headers).await?;
     for o in &body.ops {
         if let Err(msg) = o.validate() {
             return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, msg));
@@ -295,13 +383,16 @@ struct Wake {
 async fn group_events(
     State(st): State<AppState>,
     Path(group_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let known = match st.db.get_group(&group_id).await {
-        Ok(g) => g.is_some(),
+    // Always check group existence
+    let g = match st.db.get_group(&group_id).await {
+        Ok(Some(g)) => g,
+        Ok(None) => return detail(StatusCode::NOT_FOUND, "Groupe non enregistre"),
         Err(e) => return detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if !known {
-        return detail(StatusCode::NOT_FOUND, "Groupe non enregistre");
+    if let Err(resp) = check_group_token(&st, &g, &headers).await {
+        return resp;
     }
     let rx = st.events.subscribe(&group_id);
     let stream = futures_util::stream::unfold(Wake { rx, first: true }, |mut w| async move {
@@ -361,7 +452,11 @@ struct MultiWake {
     first: bool,
 }
 
-async fn user_events(State(st): State<AppState>, Query(q): Query<MultiGroups>) -> Response {
+async fn user_events(
+    State(st): State<AppState>,
+    Query(q): Query<MultiGroups>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     // Dedupe, keep order.
     let mut ids: Vec<String> = Vec::new();
     for s in q.groups.as_deref().unwrap_or_default().split(',') {
@@ -375,6 +470,27 @@ async fn user_events(State(st): State<AppState>, Query(q): Query<MultiGroups>) -
     }
     if ids.len() > MAX_STREAM_GROUPS {
         return detail(StatusCode::BAD_REQUEST, format!("max {MAX_STREAM_GROUPS} groupes par stream"));
+    }
+    // One token per stream: accept it if valid for ANY requested group, then
+    // keep only those — a member of A must not be woken by B on the shared
+    // stream, just because both were listed.
+    if !st.cfg.api_key.is_empty() {
+        let token = match headers.get("x-group-token").and_then(|v| v.to_str().ok()).map(|s| s.to_string()) {
+            Some(t) => t,
+            None => return detail(StatusCode::FORBIDDEN, "Jeton de groupe requis"),
+        };
+        let mut valid: Vec<String> = Vec::new();
+        for id in &ids {
+            match st.db.verify_group_token(id, &token).await {
+                Ok(Some(_)) => valid.push(id.clone()),
+                Ok(None) => {}, // token not valid for this group: skip it
+                Err(e) => return detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        if valid.is_empty() {
+            return detail(StatusCode::FORBIDDEN, "Jeton de groupe invalide");
+        }
+        ids = valid;
     }
     // Unknown ids are skipped (a stale local subscription must not kill the
     // stream); nothing known = 404, like the per-group endpoint.
@@ -460,14 +576,20 @@ struct PullQuery {
 async fn pull_ops(
     State(st): State<AppState>,
     Path(group_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PullQuery>,
 ) -> Result<Json<PullResponse>, Response> {
     if q.since < 0 {
         return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "since: >= 0"));
     }
-    if st.db.get_group(&group_id).await.map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.is_none() {
-        return Err(detail(StatusCode::NOT_FOUND, "Groupe non enregistre"));
-    }
+    // Always check group existence
+    let g = st
+        .db
+        .get_group(&group_id)
+        .await
+        .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| detail(StatusCode::NOT_FOUND, "Groupe non enregistre"))?;
+    check_group_token(&st, &g, &headers).await?;
     let (rows, cursor) = st
         .db
         .pull_ops(&group_id, q.since)
@@ -645,8 +767,11 @@ fn build_app(state: AppState) -> Router {
 
     // /system/ping is public (monitoring probe); everything else under
     // /api/v1 is gated, mirroring api_router's dependencies in v1/api.py.
+    // Group tokens are enforced via a helper in each group-specific handler.
     let authed = Router::new()
         .route("/system/auth-check", get(auth_check))
+        .route("/system/stats", get(system_stats))
+        .route("/system/stats/donations", post(set_donations))
         .route("/groups/register", post(register_group))
         .route("/groups/resolve/{share_code}", get(resolve_code))
         .route("/groups/{group_id}", get(get_group))
@@ -661,7 +786,7 @@ fn build_app(state: AppState) -> Router {
             state.clone(),
             |State(st), req: axum::extract::Request, next: axum::middleware::Next| async move {
                 let headers = req.headers().clone();
-                require_api_key(&st, headers).await?;
+                require_api_key(&st, &headers).await?;
                 Ok::<_, Response>(next.run(req).await)
             },
         ));
@@ -728,6 +853,10 @@ mod tests {
                 data_file: p,
                 static_dir,
                 version: "t".into(),
+                max_groups_per_key: 100,
+                max_ops_per_group: 500000,
+                max_writes_per_min: 60,
+                max_sse_per_key: 20,
             }),
             push_cfg: Arc::new(PushConfig {
                 vapid_private_key: String::new(),
@@ -888,5 +1017,313 @@ mod tests {
         let v = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
         assert_eq!(v, 42);
         bus.publish("ghost", 1); // no subscribers: no-op, no panic
+    }
+
+    // --- Group token tests ---
+
+    fn test_state_with_key(tag: &str) -> AppState {
+        let p = format!("/tmp/ardoise-maintest-gt-{}-{}.db", std::process::id(), tag);
+        let _ = std::fs::remove_file(&p);
+        let static_dir = format!("/tmp/ardoise-maintest-gt-{}-{}-static", std::process::id(), tag);
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(format!("{static_dir}/index.html"), "<html>shell</html>").unwrap();
+        AppState {
+            db: db::open(&p).unwrap(),
+            cfg: Arc::new(Config {
+                api_key: "test_server_key".into(),
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+                cors_origins: vec![],
+                port: 0,
+                data_file: p,
+                static_dir,
+                version: "t".into(),
+                max_groups_per_key: 100,
+                max_ops_per_group: 500000,
+                max_writes_per_min: 60,
+                max_sse_per_key: 20,
+            }),
+            push_cfg: Arc::new(PushConfig {
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+            }),
+            events: EventBus::default(),
+        }
+    }
+
+    fn app_with_key(tag: &str) -> Router {
+        build_app(test_state_with_key(tag))
+    }
+
+    async fn stats_json(app: &Router) -> Value {
+        let req = Request::builder()
+            .uri("/api/v1/system/stats")
+            .header("x-api-key", "test_server_key")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stats_endpoint_counts_monthly_active_groups_and_donations() {
+        let app = app_with_key("stats");
+        // Registering does NOT count (only authenticated group traffic does).
+        let (s1, b1) = register_with_token(&app, "stats-a").await;
+        assert_eq!(s1, StatusCode::OK);
+        let t1 = b1["groupToken"].as_str().unwrap().to_string();
+        let (s2, b2) = register_with_token(&app, "stats-b").await;
+        assert_eq!(s2, StatusCode::OK);
+        let t2 = b2["groupToken"].as_str().unwrap().to_string();
+
+        let v = stats_json(&app).await;
+        assert_eq!(v["monthly_users"], 0);
+        assert_eq!(v["users_goal"], 100);
+        assert_eq!(v["monthly_donations"], 0.0);
+        assert_eq!(v["donations_goal"], 50.0);
+        assert_eq!(v["currency"], "EUR");
+        assert_eq!(v["month"], db::current_month());
+
+        // First sync of a group counts it; a second sync does not double-count.
+        assert_eq!(
+            sync_with_token(&app, "stats-a", &t1, json!({ "ops": [], "since": 0 })).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            sync_with_token(&app, "stats-a", &t1, json!({ "ops": [], "since": 0 })).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            sync_with_token(&app, "stats-b", &t2, json!({ "ops": [], "since": 0 })).await,
+            StatusCode::OK
+        );
+        let v = stats_json(&app).await;
+        assert_eq!(v["monthly_users"], 2, "one row per group per month");
+
+        // Owner sets the month's donation total; the panel reads it back.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/system/stats/donations")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .body(Body::from(r#"{"amount": 12.5}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = stats_json(&app).await;
+        assert_eq!(v["monthly_donations"], 12.5);
+        assert_eq!(v["donations_month"], db::current_month());
+
+        // Negative amount: clean 422, never a 500.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/system/stats/donations")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .body(Body::from(r#"{"amount": -1}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // Without the instance password: 401 like the rest of /api/v1.
+        let req = Request::builder().uri("/api/v1/system/stats").body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    async fn register_with_token(app: &Router, gid: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/groups/register")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .body(Body::from(serde_json::to_string(&json!({ "groupId": gid })).unwrap()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        (status, v)
+    }
+
+    async fn sync_with_token(app: &Router, gid: &str, group_token: &str, body: Value) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/groups/{gid}/sync"))
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .header("x-group-token", group_token)
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn pull_with_token(app: &Router, gid: &str, group_token: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/groups/{gid}/ops?since=0"))
+            .header("x-api-key", "test_server_key")
+            .header("x-group-token", group_token)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn group_token_is_generated_and_returned_on_register() {
+        let app = app_with_key("gen1");
+        let (status, body) = register_with_token(&app, "gtoken-test").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["groupId"], "gtoken-test");
+        assert!(body["shareCode"].is_string());
+        assert!(body["groupToken"].is_string(), "groupToken must be in response");
+        let token = body["groupToken"].as_str().unwrap();
+        assert!(token.starts_with("sk_g_"), "token must have sk_g_ prefix");
+        assert!(token.len() >= 40, "token must be long enough");
+    }
+
+    #[tokio::test]
+    async fn group_token_allows_access_to_sync() {
+        let app = app_with_key("sync");
+        let (status, body) = register_with_token(&app, "gtoken-sync").await;
+        assert_eq!(status, StatusCode::OK);
+        let token = body["groupToken"].as_str().unwrap().to_string();
+        
+        // Correct token → 200
+        let op = json!({"opId": "s1", "groupId": "gtoken-sync", "entity": "group", "entityId": "gtoken-sync", "action": "create", "payload": {}, "actor": "test", "lamport": 1, "createdAt": 1});
+        let res = sync_with_token(&app, "gtoken-sync", &token, json!({ "ops": [op], "since": 0 })).await;
+        assert_eq!(res, StatusCode::OK, "correct token should allow access");
+        
+        // Wrong token → 403
+        let res = sync_with_token(&app, "gtoken-sync", "sk_g_wrong_token_xyz", json!({ "ops": [], "since": 0 })).await;
+        assert_eq!(res, StatusCode::FORBIDDEN, "wrong token should be rejected");
+        
+        // No token → 403
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/groups/gtoken-sync/sync")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .body(Body::from(serde_json::to_string(&json!({ "ops": [], "since": 0 })).unwrap()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "missing token should be rejected");
+    }
+
+    #[tokio::test]
+    async fn group_token_allows_access_to_pull() {
+        let app = app_with_key("pull");
+        let (status, body) = register_with_token(&app, "gtoken-pull").await;
+        assert_eq!(status, StatusCode::OK);
+        let token = body["groupToken"].as_str().unwrap().to_string();
+        
+        // Correct token → 200
+        let res = pull_with_token(&app, "gtoken-pull", &token).await;
+        assert_eq!(res, StatusCode::OK, "correct token should allow pull");
+        
+        // Wrong token → 403
+        let res = pull_with_token(&app, "gtoken-pull", "sk_g_wrong").await;
+        assert_eq!(res, StatusCode::FORBIDDEN, "wrong token should be rejected on pull");
+    }
+
+    #[tokio::test]
+    async fn different_tokens_different_groups() {
+        let app = app_with_key("diff");
+        
+        // Register group A
+        let (_, bodyA) = register_with_token(&app, "gtoken-A").await;
+        let tokenA = bodyA["groupToken"].as_str().unwrap().to_string();
+        
+        // Register group B
+        let (_, bodyB) = register_with_token(&app, "gtoken-B").await;
+        let tokenB = bodyB["groupToken"].as_str().unwrap().to_string();
+        
+        // Token A should not work for group B
+        let res = pull_with_token(&app, "gtoken-B", &tokenA).await;
+        assert_eq!(res, StatusCode::FORBIDDEN, "group A token should not work for group B");
+        
+        // Token B should work for group B
+        let res = pull_with_token(&app, "gtoken-B", &tokenB).await;
+        assert_eq!(res, StatusCode::OK, "group B token should work for group B");
+    }
+
+    #[tokio::test]
+    async fn user_events_token_scoped_to_valid_groups() {
+        let app = app_with_key("multi-gt");
+        let (_, bodyA) = register_with_token(&app, "mu-A").await;
+        let tokenA = bodyA["groupToken"].as_str().unwrap().to_string();
+        register_with_token(&app, "mu-B").await;
+        // Token of A on B alone: forbidden (cross-group leak closed)...
+        let req = Request::builder()
+            .uri("/api/v1/groups/events?groups=mu-B")
+            .header("x-api-key", "test_server_key")
+            .header("x-group-token", &tokenA)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        // ...but A opens, and a mixed list opens (stream filtered to valid groups).
+        let req = Request::builder()
+            .uri("/api/v1/groups/events?groups=mu-A")
+            .header("x-api-key", "test_server_key")
+            .header("x-group-token", &tokenA)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        let req = Request::builder()
+            .uri("/api/v1/groups/events?groups=mu-A,mu-B")
+            .header("x-api-key", "test_server_key")
+            .header("x-group-token", &tokenA)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn group_token_not_required_in_dev_mode() {
+        // Dev mode: empty API key → no group token required
+        let p = format!("/tmp/ardoise-maintest-{}-dev.db", std::process::id());
+        let _ = std::fs::remove_file(&p);
+        let static_dir = format!("/tmp/ardoise-maintest-{}-dev-static", std::process::id());
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(format!("{static_dir}/index.html"), "<html></html>").unwrap();
+        let state = AppState {
+            db: db::open(&p).unwrap(),
+            cfg: Arc::new(Config {
+                api_key: String::new(), // empty = dev mode
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+                cors_origins: vec![],
+                port: 0,
+                data_file: p,
+                static_dir,
+                version: "t".into(),
+                max_groups_per_key: 100,
+                max_ops_per_group: 500000,
+                max_writes_per_min: 60,
+                max_sse_per_key: 20,
+            }),
+            push_cfg: Arc::new(PushConfig {
+                vapid_private_key: String::new(),
+                vapid_subject: "mailto:t@example.com".into(),
+            }),
+            events: EventBus::default(),
+        };
+        let app = build_app(state);
+        
+        // Register should work without API key in dev mode
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/groups/register")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&json!({ "groupId": "dev-test" })).unwrap()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "register should work in dev mode");
     }
 }
