@@ -109,8 +109,10 @@
     color: var(--foreground);
     font-family: "Lexend Variable", system-ui, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
-    /* Safe-area padding for iOS standalone PWA */
-    padding-top: env(safe-area-inset-top);
+    /* Safe-area padding for iOS standalone PWA. In the Capacitor Android app,
+       MainActivity injects --sat (status-bar height in CSS px) so the web
+       paints under the edge-to-edge band; max() keeps both working. */
+    padding-top: max(var(--sat, 0px), env(safe-area-inset-top));
     padding-bottom: env(safe-area-inset-bottom);
     overscroll-behavior-y: none;
     /* Kill the grey tap flash on iOS/Android for a native feel */

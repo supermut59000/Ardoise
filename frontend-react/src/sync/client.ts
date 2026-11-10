@@ -1,5 +1,7 @@
 import type { Operation } from './operation'
 import { getApiKey } from '@/lib/auth'
+import { getGroupToken } from '@/lib/groupToken'
+import { Capacitor, CapacitorHttp } from '@capacitor/core'
 
 /** The over-the-wire operation: exactly our Operation minus the local `synced` flag. */
 export type WireOp = Omit<Operation, 'synced'>
@@ -7,6 +9,7 @@ export type WireOp = Omit<Operation, 'synced'>
 export interface GroupInfo {
   groupId: string
   shareCode: string
+  groupToken: string
   serverGeneration: string
 }
 
@@ -34,35 +37,102 @@ function requestTimeout(): AbortSignal | undefined {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const key = getApiKey()
-  let res: Response
-  try {
-    res = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      signal: requestTimeout(),
-      headers: {
-        'Content-Type': 'application/json',
-        ...(key ? { 'X-API-Key': key } : {}),
-        ...init?.headers,
-      },
-    })
-  } catch (e) {
-    // Network unreachable / offline / timed out: transient, not a rejection.
-    throw new SyncError(e instanceof Error ? e.message : 'network error')
+  const groupToken = getGroupTokenFromPath(path)
+  const url = `${API_BASE}${path}`
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(key ? { 'X-API-Key': key } : {}),
+    ...(groupToken ? { 'X-Group-Token': groupToken } : {}),
   }
-  if (res.status === 401) {
+  let status: number
+  let data: unknown
+  if (Capacitor.isNativePlatform()) {
+    // Native HTTP bridge: bypasses the WebView's CORS and mixed-content
+    // blocks (playbook ~/Work/guide-app-android/ §5.7, pattern VroomVroom).
+    // JSON endpoints only — the SSE stream (openEventStream) stays on raw
+    // fetch, because the bridge buffers the whole response before resolving.
+    try {
+      const res = await CapacitorHttp.request({
+        url,
+        method: (init?.method ?? 'GET').toUpperCase(),
+        headers,
+        data: init?.body ?? undefined,
+        readTimeout: REQUEST_TIMEOUT_MS,
+      })
+      status = res.status
+      data = res.data
+    } catch (e) {
+      // Network unreachable / offline / timed out: transient, not a rejection.
+      throw new SyncError(e instanceof Error ? e.message : 'network error')
+    }
+  } else {
+    let res: Response
+    try {
+      res = await fetch(url, {
+        ...init,
+        signal: requestTimeout(),
+        headers: { ...headers, ...init?.headers },
+      })
+    } catch (e) {
+      // Network unreachable / offline / timed out: transient, not a rejection.
+      throw new SyncError(e instanceof Error ? e.message : 'network error')
+    }
+    status = res.status
+    if (res.ok) data = await res.json()
+  }
+  if (status === 401) {
     // Missing/wrong shared password. Callers decide whether to prompt.
     throw new SyncError('Mot de passe du serveur requis', 401)
   }
-  if (!res.ok) {
-    throw new SyncError(`HTTP ${res.status}`, res.status)
+  if (status < 200 || status >= 300) {
+    throw new SyncError(`HTTP ${status}`, status)
   }
-  return res.json() as Promise<T>
+  return data as T
+}
+
+/** Donations panel data (server: GET /system/stats). */
+export interface AppStats {
+  month: string
+  monthly_users: number
+  users_goal: number
+  monthly_donations: number
+  donations_goal: number
+  donations_month: string
+  currency: string
+}
+
+/**
+ * Fetch the monthly stats for the donations panel. Returns null when the
+ * endpoint is missing (older server build) or offline — the panel degrades to
+ * a hint. A 401 (missing server password) is rethrown so the caller can open
+ * the key dialog, like the rest of the app.
+ */
+export async function getStats(): Promise<AppStats | null> {
+  try {
+    return await request<AppStats>('/system/stats')
+  } catch (e) {
+    if (e instanceof SyncError && e.status === 401) throw e
+    return null
+  }
 }
 
 /** Validate a candidate password against the server. Used by the key dialog. */
 export type AuthCheckResult = 'ok' | 'rejected' | 'unreachable'
 
 export async function checkApiKey(key: string): Promise<AuthCheckResult> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await CapacitorHttp.request({
+        url: `${API_BASE}/system/auth-check`,
+        method: 'GET',
+        headers: { 'X-API-Key': key },
+        readTimeout: REQUEST_TIMEOUT_MS,
+      })
+      return res.status >= 200 && res.status < 300 ? 'ok' : 'rejected'
+    } catch {
+      return 'unreachable'
+    }
+  }
   try {
     const res = await fetch(`${API_BASE}/system/auth-check`, {
       signal: requestTimeout(),
@@ -72,6 +142,26 @@ export async function checkApiKey(key: string): Promise<AuthCheckResult> {
   } catch {
     return 'unreachable'
   }
+}
+
+/** Extract the group token for a request path. `path` may be relative or a full
+ *  URL (dev API_BASE). Handles both shapes: /groups/{id}/... and the multi-group
+ *  /groups/events stream — for the latter any requested group's token works; the
+ *  server keeps only the groups that token is valid for. Null for non-group paths
+ *  (and in dev mode: the server then checks nothing). */
+export function getGroupTokenFromPath(path: string): string | null {
+  const u = new URL(path, 'http://local')
+  // Multi-group SSE first: /groups/{id}/events would otherwise capture 'events'
+  // as an id via the regex below.
+  if (u.pathname.endsWith('/groups/events')) {
+    for (const gid of u.searchParams.get('groups')?.split(',') ?? []) {
+      const token = getGroupToken(gid)
+      if (token) return token
+    }
+    return null
+  }
+  const match = u.pathname.match(/\/groups\/([^/]+)/)
+  return match ? getGroupToken(decodeURIComponent(match[1])) : null
 }
 
 export function toWire(op: Operation): WireOp {
@@ -120,11 +210,13 @@ export function syncOps(
  */
 async function openSse(url: string, signal: AbortSignal): Promise<Response> {
   const key = getApiKey()
+  // Derive group token from the URL (incl. ?groups= for the multi-group stream)
+  const groupToken = getGroupTokenFromPath(url)
   let res: Response
   try {
     res = await fetch(url, {
       signal,
-      headers: { Accept: 'text/event-stream', ...(key ? { 'X-API-Key': key } : {}) },
+      headers: { Accept: 'text/event-stream', ...(key ? { 'X-API-Key': key } : {}), ...(groupToken ? { 'X-Group-Token': groupToken } : {}) },
     })
   } catch (e) {
     throw new SyncError(e instanceof Error ? e.message : 'network error')

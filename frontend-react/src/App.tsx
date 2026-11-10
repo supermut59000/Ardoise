@@ -7,6 +7,7 @@ import { SyncBar } from '@/components/layout/SyncBar'
 import { PwaPrompt } from '@/components/layout/PwaPrompt'
 import { ApiKeyDialog } from '@/components/layout/ApiKeyDialog'
 import { ErrorBoundary } from '@/components/layout/ErrorBoundary'
+import { StatusBarSync } from '@/components/layout/StatusBarSync'
 import { useSync } from '@/hooks/use-sync'
 import { AUTH_REQUIRED_EVENT } from '@/lib/auth'
 import { syncPushGroups } from '@/lib/push'
@@ -30,6 +31,8 @@ function App() {
 
   return (
     <>
+      {/* Native Android: status-bar icons follow the app theme (no-op elsewhere). */}
+      <StatusBarSync />
       <PwaPrompt />
       <SyncBar online={online} syncing={syncing} pending={pending} />
       {/* A page crash degrades to a French fallback + reload, never a white screen. */}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Plus, Wallet, ChevronRight, Menu, Sun, Moon, Download, Upload, LogIn, DownloadCloud, KeyRound, Users, Bell, BellOff } from 'lucide-react'
+import { Plus, Wallet, ChevronRight, Menu, Sun, Moon, Download, Upload, LogIn, DownloadCloud, KeyRound, Users, Bell, BellOff, Heart } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -11,6 +11,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import { InstallHelpDialog } from '@/components/layout/InstallHelpDialog'
+import { DonationsDialog } from '@/components/layout/DonationsDialog'
 import { MemberAvatar } from '@/components/ui/member-avatar'
 import { useGroups } from '@/hooks/use-groups'
 import { useInstallPrompt } from '@/hooks/use-install-prompt'
@@ -37,6 +38,7 @@ export function Groups() {
   const [joinCode, setJoinCode] = useState('')
   const [joining, setJoining] = useState(false)
   const [installHelpOpen, setInstallHelpOpen] = useState(false)
+  const [donationsOpen, setDonationsOpen] = useState(false)
   const isDark = resolvedTheme === 'dark'
   // A join interrupted by the password gate; retried once the key is accepted.
   const pendingJoin = useRef<string | null>(null)
@@ -162,6 +164,9 @@ export function Groups() {
             )}
             <DropdownMenuItem onSelect={() => promptForApiKey()}>
               <KeyRound /> Mot de passe du serveur
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setDonationsOpen(true)}>
+              <Heart /> Dons &amp; stats
             </DropdownMenuItem>
             {push.state === 'off' && (
               <DropdownMenuItem onSelect={() => void push.enable()} disabled={push.busy}>
@@ -291,6 +296,7 @@ export function Groups() {
       </div>
 
       <InstallHelpDialog open={installHelpOpen} onOpenChange={setInstallHelpOpen} />
+      <DonationsDialog open={donationsOpen} onOpenChange={setDonationsOpen} />
     </main>
   )
 }
