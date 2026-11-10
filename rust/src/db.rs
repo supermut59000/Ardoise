@@ -264,8 +264,25 @@ pub fn open(path: &str) -> Result<Db> {
             group_id TEXT NOT NULL,
             first_seen INTEGER NOT NULL,
             PRIMARY KEY (month, group_id)
+        );
+        -- Capacity ladder: donations fund user capacity in explicit steps
+        -- (owner-editable, no redeploy). The row with at_eur = 0 is the base
+        -- capacity the current infra already absorbs without any donation.
+        CREATE TABLE IF NOT EXISTS capacity_tiers (
+            at_eur REAL NOT NULL PRIMARY KEY,
+            users INTEGER NOT NULL
         );",
     )?;
+    // Seed the ladder once, and only when it is empty, so an owner who later
+    // removes every tier is not silently re-seeded on the next start.
+    let tiers_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM capacity_tiers", [], |r| r.get(0))
+        .unwrap_or(0);
+    if tiers_rows == 0 {
+        conn.execute_batch(
+            "INSERT INTO capacity_tiers (at_eur, users) VALUES (0, 80000), (12, 120000);",
+        )?;
+    }
     // Seed the server generation once at startup so /sync reads it on the
     // read-only pool instead of queueing a no-op write per request.
     conn.execute(
@@ -286,9 +303,9 @@ pub fn open(path: &str) -> Result<Db> {
     }
     // Migration: server_meta gains the donations-panel columns the same way
     // (idempotent per column).
-    // Capacity model: donations fund a monthly user capacity, linear
-    // (default 12 EUR/month <-> 80 000 monthly users). Both knobs live in the
-    // DB so the owner can re-size the infra claim without a redeploy.
+    // capacity_users / capacity_donations are the old linear knobs (12 EUR
+    // <-> 80 000 users); they are kept so an existing DB is not rebuilt, but
+    // capacity_tiers above is what the API now reports.
     for (column, definition) in [
         ("capacity_users", "INTEGER NOT NULL DEFAULT 80000"),
         ("capacity_donations", "REAL NOT NULL DEFAULT 12"),
@@ -455,16 +472,46 @@ impl Db {
         .await
     }
 
-    /// (capacity_users, capacity_donations, donations, donations_goal,
-    /// donations_month) from the single server_meta row.
-    pub async fn stats_meta(&self) -> Result<(i64, f64, f64, f64, String)> {
+    /// (donations, donations_goal, donations_month) from the single
+    /// server_meta row. donations_goal is a legacy fallback for clients that
+    /// do not know the ladder yet.
+    pub async fn stats_meta(&self) -> Result<(f64, f64, String)> {
         self.with_reader(|conn| {
-            let (cu, cd, d, dg, dm): (i64, f64, f64, f64, String) = conn.query_row(
-                "SELECT capacity_users, capacity_donations, donations, donations_goal, donations_month FROM server_meta WHERE id = 1",
+            let (d, dg, dm): (f64, f64, String) = conn.query_row(
+                "SELECT donations, donations_goal, donations_month FROM server_meta WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            Ok((cu, cd, d, dg, dm))
+            Ok((d, dg, dm))
+        })
+        .await
+    }
+
+    /// The capacity ladder, ordered by amount. Empty is possible (owner
+    /// cleared it) and means "no capacity claim".
+    pub async fn capacity_tiers(&self) -> Result<Vec<(f64, i64)>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare("SELECT at_eur, users FROM capacity_tiers ORDER BY at_eur")?;
+            let rows: Vec<(f64, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Admin: replace the whole ladder. Runs inside the writer batcher's open
+    /// transaction (plain statements, no BEGIN/COMMIT here), so a failed
+    /// statement rolls the swap back and the previous ladder stays intact.
+    pub async fn replace_capacity_tiers(&self, tiers: &[(f64, i64)]) -> Result<()> {
+        let tiers: Vec<(f64, i64)> = tiers.to_vec();
+        self.with_writer(move |conn| {
+            conn.execute("DELETE FROM capacity_tiers", [])?;
+            let mut ins = conn.prepare("INSERT INTO capacity_tiers (at_eur, users) VALUES (?1, ?2)")?;
+            for (at, users) in &tiers {
+                ins.execute(params![at, users])?;
+            }
+            Ok(())
         })
         .await
     }
@@ -812,12 +859,35 @@ mod tests {
         db.heartbeat("gA").await; // duplicate: no second row
         db.heartbeat("gB").await;
         assert_eq!(db.monthly_users().await.unwrap(), 2);
-        let (cu, cd, d, dg, dm) = db.stats_meta().await.unwrap();
-        assert_eq!((cu, cd, d, dg, dm), (80000, 12.0, 0.0, 50.0, String::new()));
+        let (d, dg, dm) = db.stats_meta().await.unwrap();
+        assert_eq!((d, dg, dm), (0.0, 50.0, String::new()));
         db.set_donations(12.5, "2026-07").await.unwrap();
-        let (_, _, d, _, dm) = db.stats_meta().await.unwrap();
+        let (d, _, dm) = db.stats_meta().await.unwrap();
         assert_eq!(d, 12.5);
         assert_eq!(dm, "2026-07");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn capacity_ladder_is_seeded_and_replacable() {
+        let p = tmp_path("ladder");
+        let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        // Default ladder: base capacity without any donation, then 12 EUR.
+        assert_eq!(
+            db.capacity_tiers().await.unwrap(),
+            vec![(0.0, 80000), (12.0, 120000)]
+        );
+        db.replace_capacity_tiers(&[(0.0, 80000), (12.0, 120000), (30.0, 200000)])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.capacity_tiers().await.unwrap(),
+            vec![(0.0, 80000), (12.0, 120000), (30.0, 200000)]
+        );
+        // A second call replaces, it does not append.
+        db.replace_capacity_tiers(&[(0.0, 90000)]).await.unwrap();
+        assert_eq!(db.capacity_tiers().await.unwrap(), vec![(0.0, 90000)]);
         let _ = std::fs::remove_file(&p);
     }
 

@@ -107,12 +107,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export interface AppStats {
   month: string
   monthly_users: number
-  /** Monthly user capacity funded by this month's donations (server: linear model). */
+  /** Monthly user capacity reached on the donation ladder (server-side tiers). */
   users_capacity: number
   monthly_donations: number
+  /** Legacy linear target; used only when the server has no ladder yet. */
   donations_goal: number
   donations_month: string
   currency: string
+  /** Ladder steps (EUR/month -> users), ascending. Absent on older servers. */
+  capacity_tiers?: { at: number; users: number }[]
+  /** Next step to aim for, null when the top tier is reached. */
+  next_tier_at?: number | null
+  next_tier_users?: number | null
 }
 
 /**

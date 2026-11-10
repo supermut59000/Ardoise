@@ -79,6 +79,27 @@ export function barPct(value: number, goal: number): number {
   return Math.min(100, Math.max(0, Math.round((value / goal) * 100)))
 }
 
+/**
+ * What the donations bar is filled towards: the next ladder step when the
+ * server publishes one, otherwise the legacy `donations_goal`.
+ * Returns the goal amount and the label under the bar.
+ */
+export function donationsGoal(stats: AppStats): { goal: number; label: string } {
+  const hasLadder = Array.isArray(stats.capacity_tiers) && stats.capacity_tiers.length > 0
+  if (hasLadder) {
+    if (stats.next_tier_at == null) {
+      const top = (stats.capacity_tiers as { at: number; users: number }[]).slice(-1)[0]
+      return { goal: top.at, label: 'palier maximum atteint' }
+    }
+    const users = stats.next_tier_users ?? 0
+    return {
+      goal: stats.next_tier_at,
+      label: `prochain palier : ${formatCents(Math.round(stats.next_tier_at * 100))} (${users.toLocaleString('fr-FR')} utilisateurs)`,
+    }
+  }
+  return { goal: stats.donations_goal, label: `objectif ${formatCents(Math.round(stats.donations_goal * 100))}` }
+}
+
 function StatBar({
   icon, label, valueText, goalText, pct,
 }: { icon: React.ReactNode; label: string; valueText: string; goalText: string; pct: number }) {
@@ -177,8 +198,8 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
                 valueText={stats.monthly_users.toLocaleString('fr-FR')}
                 goalText={
                   stats.users_capacity > 0
-                    ? `capacite ${stats.users_capacity.toLocaleString('fr-FR')} (financee par les dons)`
-                    : 'capacite 0 — les dons financent la capacite'
+                    ? `capacite ${stats.users_capacity.toLocaleString('fr-FR')}`
+                    : 'capacite 0'
                 }
                 pct={barPct(stats.monthly_users, stats.users_capacity)}
               />
@@ -186,8 +207,8 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
                 icon={<HandCoins className="size-3.5" />}
                 label={`Dons de ${monthLabel(stats.donations_month || stats.month)}`}
                 valueText={formatCents(Math.round(stats.monthly_donations * 100))}
-                goalText={`objectif ${formatCents(Math.round(stats.donations_goal * 100))}`}
-                pct={barPct(stats.monthly_donations, stats.donations_goal)}
+                goalText={donationsGoal(stats).label}
+                pct={barPct(stats.monthly_donations, donationsGoal(stats).goal)}
               />
             </div>
             {DONATION_URL ? (
@@ -201,7 +222,7 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
                   <span className="ml-auto text-xs font-normal italic opacity-90">PayPal</span>
                 </Button>
                 <p className="text-center text-[11px] text-muted-foreground">
-                  paypal.me/wiwibaguette — 12 €/mois couvre deja ~80 000 utilisateurs.
+                  paypal.me/wiwibaguette — 12 €/mois finance le palier suivant de la capacite.
                 </p>
               </div>
             ) : (

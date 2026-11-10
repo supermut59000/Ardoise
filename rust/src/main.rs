@@ -186,27 +186,56 @@ async fn check_group_token(st: &AppState, g: &db::Group, headers: &axum::http::H
 /// to be transparent, but the gate keeps anonymous scraping off the box.
 async fn system_stats(State(st): State<AppState>) -> Json<Value> {
     let users = st.db.monthly_users().await.unwrap_or(0);
-    let (capacity_users, capacity_donations, donations, donations_goal, donations_month) = st
+    let (donations, donations_goal, donations_month) = st
         .db
         .stats_meta()
         .await
-        .unwrap_or((80000, 12.0, 0.0, 50.0, String::new()));
-    // The donations bar funds the users bar: linear capacity
-    // (default 12 EUR/month <-> 80 000 monthly users, tunable in server_meta).
-    let users_capacity = if capacity_donations > 0.0 {
-        ((donations * capacity_users as f64) / capacity_donations).round() as u64
-    } else {
-        0
-    };
+        .unwrap_or((0.0, 50.0, String::new()));
+    let tiers = st.db.capacity_tiers().await.unwrap_or_default();
+    let (users_capacity, next_tier) = tier_capacity(&tiers, donations);
     Json(json!({
         "month": db::current_month(),
         "monthly_users": users,
         "users_capacity": users_capacity,
+        "capacity_tiers": tiers
+            .iter()
+            .map(|(at, users)| json!({ "at": at, "users": users }))
+            .collect::<Vec<Value>>(),
+        "next_tier_at": next_tier.map(|t| t.0),
+        "next_tier_users": next_tier.map(|t| t.1),
         "monthly_donations": donations,
+        // Legacy target for clients that do not know the ladder yet.
         "donations_goal": donations_goal,
         "donations_month": donations_month,
         "currency": "EUR",
     }))
+}
+
+/// Capacity ladder: the highest tier whose price is reached by this month's
+/// donations. `at_eur = 0` is the base capacity the infra already absorbs
+/// without any donation, so a month of 0 EUR still claims that many users.
+/// Returns the reached capacity and the next tier to aim for (None at the top).
+pub fn tier_capacity(tiers: &[(f64, i64)], donations: f64) -> (u64, Option<(f64, i64)>) {
+    let mut reached: Option<(f64, i64)> = None;
+    let mut next: Option<(f64, i64)> = None;
+    for t in tiers {
+        if t.0 <= donations {
+            reached = Some(*t);
+        } else {
+            next = Some(*t);
+            break;
+        }
+    }
+    (reached.map(|t| t.1.max(0) as u64).unwrap_or(0), next)
+}
+
+/// Owner key only (the public APP_KEY must never reach the admin routes).
+fn is_owner(st: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    if st.cfg.api_key.is_empty() {
+        return true; // dev mode: no owner key configured
+    }
+    let given = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+    ct_eq(given, &st.cfg.api_key)
 }
 
 #[derive(serde::Deserialize)]
@@ -224,11 +253,8 @@ async fn set_donations(
     headers: axum::http::HeaderMap,
     Json(body): Json<DonationsBody>,
 ) -> Result<Json<Value>, Response> {
-    if !st.cfg.api_key.is_empty() {
-        let given = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
-        if !ct_eq(given, &st.cfg.api_key) {
-            return Err(detail(StatusCode::FORBIDDEN, "Clé administrateur requise"));
-        }
+    if !is_owner(&st, &headers) {
+        return Err(detail(StatusCode::FORBIDDEN, "Clé administrateur requise"));
     }
     if body.amount < 0.0 {
         return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "amount: >= 0"));
@@ -239,6 +265,58 @@ async fn set_donations(
         .await
         .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "status": "ok", "amount": body.amount, "month": month })))
+}
+
+#[derive(serde::Deserialize)]
+struct TiersBody {
+    tiers: Vec<TierIn>,
+}
+
+#[derive(serde::Deserialize)]
+struct TierIn {
+    at: f64,
+    users: i64,
+}
+
+/// Owner-maintained capacity ladder (EUR/month -> monthly users claimed).
+/// Replaces the whole table atomically, so a bad payload cannot leave the
+/// stats half-updated. Sorted, no duplicate price, no negative values.
+async fn set_capacity_tiers(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<TiersBody>,
+) -> Result<Json<Value>, Response> {
+    if !is_owner(&st, &headers) {
+        return Err(detail(StatusCode::FORBIDDEN, "Clé administrateur requise"));
+    }
+    if body.tiers.is_empty() {
+        return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "tiers: au moins un palier"));
+    }
+    if body.tiers.len() > 32 {
+        return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "tiers: 32 paliers maximum"));
+    }
+    let mut tiers: Vec<(f64, i64)> = Vec::with_capacity(body.tiers.len());
+    for t in &body.tiers {
+        if !t.at.is_finite() || t.at < 0.0 {
+            return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "at: montant >= 0"));
+        }
+        if t.users < 0 {
+            return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "users: >= 0"));
+        }
+        tiers.push((t.at, t.users));
+    }
+    tiers.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if tiers.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "tiers: montants dupliques"));
+    }
+    st.db
+        .replace_capacity_tiers(&tiers)
+        .await
+        .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "status": "ok",
+        "tiers": tiers.iter().map(|(at, users)| json!({ "at": at, "users": users })).collect::<Vec<Value>>(),
+    })))
 }
 
 // --- handlers: groups ---
@@ -799,6 +877,7 @@ fn build_app(state: AppState) -> Router {
         .route("/system/auth-check", get(auth_check))
         .route("/system/stats", get(system_stats))
         .route("/system/stats/donations", post(set_donations))
+        .route("/system/stats/capacity-tiers", post(set_capacity_tiers))
         .route("/groups/register", post(register_group))
         .route("/groups/resolve/{share_code}", get(resolve_code))
         .route("/groups/{group_id}", get(get_group))
@@ -1228,7 +1307,10 @@ mod tests {
 
         let v = stats_json(&app).await;
         assert_eq!(v["monthly_users"], 0);
-        assert_eq!(v["users_capacity"], 0, "no donations -> no funded capacity");
+        // Base tier (at_eur = 0): the infra already absorbs this many users.
+        assert_eq!(v["users_capacity"], 80000);
+        assert_eq!(v["next_tier_at"], 12.0, "next ladder step to aim for");
+        assert_eq!(v["next_tier_users"], 120000);
         assert_eq!(v["monthly_donations"], 0.0);
         assert_eq!(v["donations_goal"], 50.0);
         assert_eq!(v["currency"], "EUR");
@@ -1263,8 +1345,10 @@ mod tests {
         let v = stats_json(&app).await;
         assert_eq!(v["monthly_donations"], 12.5);
         assert_eq!(v["donations_month"], db::current_month());
-        // 12.5 EUR * 80000 / 12 EUR, rounded = 83333 funded users.
-        assert_eq!(v["users_capacity"], 83333);
+        // 12.5 EUR reaches the 12 EUR step: capacity is that step, not a
+        // linear extrapolation.
+        assert_eq!(v["users_capacity"], 120000);
+        assert_eq!(v["next_tier_at"], Value::Null, "default ladder top reached");
 
         // Negative amount: clean 422, never a 500.
         let req = Request::builder()
@@ -1285,6 +1369,95 @@ mod tests {
             app.clone().oneshot(req).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn tier_capacity_takes_the_highest_reached_step() {
+        let tiers = [(0.0, 80000), (12.0, 120000), (30.0, 200000)];
+        assert_eq!(tier_capacity(&tiers, 0.0), (80000, Some((12.0, 120000))));
+        assert_eq!(tier_capacity(&tiers, 11.99), (80000, Some((12.0, 120000))));
+        assert_eq!(tier_capacity(&tiers, 12.0), (120000, Some((30.0, 200000))));
+        assert_eq!(tier_capacity(&tiers, 29.99), (120000, Some((30.0, 200000))));
+        assert_eq!(tier_capacity(&tiers, 30.0), (200000, None));
+        assert_eq!(tier_capacity(&tiers, 9999.0), (200000, None), "above the top step");
+        // No base row at all -> nothing claimed until the first step.
+        assert_eq!(tier_capacity(&[(12.0, 120000)], 0.0), (0, Some((12.0, 120000))));
+        assert_eq!(tier_capacity(&[], 50.0), (0, None), "empty ladder = no claim");
+    }
+
+    async fn post_tiers(app: &Router, key: &str, body: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/system/stats/capacity-tiers")
+            .header("content-type", "application/json")
+            .header("x-api-key", key)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn capacity_tiers_are_owner_only_and_replace_the_ladder() {
+        let app = app_with_keys("tiers");
+        // The public app key can read stats but never rewrite the ladder.
+        assert_eq!(
+            post_tiers(&app, "test_app_key", r#"{"tiers":[{"at":0,"users":1}]}"#).await,
+            StatusCode::FORBIDDEN
+        );
+        // Validation: empty list, duplicate amounts, negative amounts.
+        assert_eq!(
+            post_tiers(&app, "test_server_key", r#"{"tiers":[]}"#).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_tiers(&app, "test_server_key", r#"{"tiers":[{"at":0,"users":1},{"at":0,"users":2}]}"#).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_tiers(&app, "test_server_key", r#"{"tiers":[{"at":-5,"users":1}]}"#).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_tiers(&app, "test_server_key", r#"{"tiers":[{"at":12,"users":-1}]}"#).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        // Rejected writes left the seeded ladder intact.
+        let v = stats_json(&app).await;
+        assert_eq!(v["users_capacity"], 80000);
+        assert_eq!(v["capacity_tiers"].as_array().unwrap().len(), 2);
+
+        // Owner writes a new ladder (given unsorted: the server sorts it).
+        assert_eq!(
+            post_tiers(
+                &app,
+                "test_server_key",
+                r#"{"tiers":[{"at":30,"users":200000},{"at":0,"users":80000},{"at":12,"users":120000}]}"#
+            )
+            .await,
+            StatusCode::OK
+        );
+        let v = stats_json(&app).await;
+        let ladder = v["capacity_tiers"].as_array().unwrap();
+        assert_eq!(ladder.len(), 3, "replaced, not appended");
+        assert_eq!(ladder[0]["at"], 0.0);
+        assert_eq!(ladder[2]["users"], 200000);
+
+        // A donation lands on its step and announces the next one.
+        assert_eq!(
+            post_tiers(&app, "test_server_key", r#"{"tiers":[{"at":0,"users":80000},{"at":12,"users":120000},{"at":30,"users":200000}]}"#).await,
+            StatusCode::OK
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/system/stats/donations")
+            .header("content-type", "application/json")
+            .header("x-api-key", "test_server_key")
+            .body(Body::from(r#"{"amount": 30}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        let v = stats_json(&app).await;
+        assert_eq!(v["users_capacity"], 200000);
+        assert_eq!(v["next_tier_at"], Value::Null);
     }
 
     async fn register_with_token(app: &Router, gid: &str) -> (StatusCode, Value) {
