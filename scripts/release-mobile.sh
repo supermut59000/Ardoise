@@ -115,19 +115,24 @@ if grep -qE "W-[0-9]{4}|E-[0-9]{4}" /tmp/release-validate.out; then
   grep -oE "[WE]-[0-9]{4}" /tmp/release-validate.out | sort | uniq -c
   die "bundletool signale des alertes sur le bundle"
 fi
-BADGING="$("$AAPT2" dump badging "$APK" 2>/dev/null)"
-echo "$BADGING" | grep -q "name='$EXPECTED_APP_ID'" || die "applicationId different de $EXPECTED_APP_ID"
-echo "$BADGING" | grep -q "versionCode='$CODE'" || die "versionCode pas dans l'artefact"
-echo "$BADGING" | grep -q "versionName='$VERSION'" || die "versionName pas dans l'artefact"
-echo "$BADGING" | grep -q "targetSdkVersion='$EXPECTED_TARGET_SDK'" || die "targetSdk != $EXPECTED_TARGET_SDK (Play le refuse)"
-# allowBackup=false : les jetons de groupe ne doivent jamais repartir en sauvegarde
-# cloud (regressee possible quand `cap add android` regere le manifest).
-"$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml 2>/dev/null | grep -q 'allowBackup.*=false' \
+# Sorties capturees dans des FICHIERS, pas pipees dans `grep -q` : grep -q rend la main
+# tot, l'outil amont recoit SIGPIPE et, avec `set -o pipefail`, le pipeline « echoue »
+# (c'est la regue du guide : ne jamais piper adb/aapt2 sur head/q).
+"$AAPT2" dump badging "$APK" > /tmp/release-badging.txt 2>/dev/null || die "aapt2 badging a echoue"
+"$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml > /tmp/release-manifest.xml 2>/dev/null || die "aapt2 xmltree a echoue"
+grep -q "name='$EXPECTED_APP_ID'" /tmp/release-badging.txt || die "applicationId different de $EXPECTED_APP_ID"
+grep -q "versionCode='$CODE'" /tmp/release-badging.txt || die "versionCode pas dans l'artefact"
+grep -q "versionName='$VERSION'" /tmp/release-badging.txt || die "versionName pas dans l'artefact"
+grep -q "targetSdkVersion:'$EXPECTED_TARGET_SDK'" /tmp/release-badging.txt || die "targetSdk != $EXPECTED_TARGET_SDK (Play le refuse)"
+grep -q 'allowBackup.*=false' /tmp/release-manifest.xml \
   || die "allowBackup n'est plus false : les tokens repartiraient dans la sauvegarde Google"
+grep -q 'dataExtractionRules' /tmp/release-manifest.xml \
+  || die "dataExtractionRules absente de l'artefat"
 
 step "8. Signature"
-"$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | grep -E "certificate DN|SHA-256 digest" | sed 's/^/  /'
-if "$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | grep -q "androiddebugkey"; then
+"$APKSIGNER" verify --print-certs "$APK" > /tmp/release-signing.txt 2>/dev/null || die "apksigner verify a echoue"
+grep -E "certificate DN|SHA-256 digest" /tmp/release-signing.txt | sed 's/^/  /'
+if grep -q "androiddebugkey" /tmp/release-signing.txt; then
   die "build signe par la CLE DEBUG : android/key.properties absent ? (jamais uploadable)"
 fi
 
@@ -161,4 +166,4 @@ if [ "$TAG" = true ]; then
   echo "  tag v${VERSION} cree (git push origin v${VERSION})"
 fi
 
-printf '\nPRet : uploader dist/Ardoise-v%s-%s.aab dans Play Console (track interne d\'abord).\n' "$VERSION" "$CODE"
+printf "\nPrêt : uploader dist/Ardoise-v%s-%s.aab dans Play Console (track interne d'abord).\n" "$VERSION" "$CODE"
