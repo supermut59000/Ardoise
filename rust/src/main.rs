@@ -96,6 +96,10 @@ struct AppState {
     events: EventBus,
     /// Per-client token buckets (writes, registrations, code lookups).
     limiter: Arc<rate::Limiter>,
+    /// Concurrent wake streams per client.
+    streams: Arc<rate::Streams>,
+    /// Stored ops per group, cached after the first write (see assert_group_capacity).
+    op_counts: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 fn env(name: &str, default: &str) -> String {
@@ -163,6 +167,70 @@ fn rate_scope(cfg: &Config, path: &str, method: &Method) -> Option<(&'static str
         return Some(("write", rate::Budget::per_min(cfg.max_writes_per_min)));
     }
     None
+}
+
+/// Ops accepted in ONE write request. 5 000 ops is roughly 750 Ko of JSON,
+/// under axum's default 2 Mo body limit and far above a legitimate offline
+/// catch-up. Abuse guard, not a product limit (like MAX_STREAM_GROUPS below).
+const MAX_OPS_PER_REQUEST: usize = 5_000;
+
+/// Storage ceiling per group (`MAX_OPS_PER_GROUP`). The count is read once per
+/// group per process — a COUNT over 500 000 rows is not something to repeat on
+/// every write — and then carried in memory. It never decreases: a group that
+/// was once big stays counted, which is the conservative direction.
+async fn assert_group_capacity(st: &AppState, group_id: &str, incoming: usize) -> Result<(), Response> {
+    let limit = st.cfg.max_ops_per_group;
+    if limit == 0 {
+        return Ok(()); // 0 = plafond eteint
+    }
+    // Le guard doit mourir AVANT tout await : un MutexGuard<std::sync::Mutex>
+    // tenu par-dessus un .await rend la future du handler non-Send, et axum
+    // refuse alors l'handler tout entier (E0277, message opaque).
+    let cached = st.op_counts.lock().unwrap().get(group_id).copied();
+    let base = match cached {
+        Some(n) => n,
+        None => {
+            let n = st
+                .db
+                .count_ops(group_id)
+                .await
+                .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut m = st.op_counts.lock().unwrap();
+            m.insert(group_id.to_string(), n);
+            n
+        }
+    };
+    if base.saturating_add(incoming as i64) > limit as i64 {
+        return Err(detail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Groupe plein : {} operations maximum ({} deja stockees)", limit, base),
+        ));
+    }
+    Ok(())
+}
+
+fn bump_op_counts(st: &AppState, group_id: &str, accepted: usize) {
+    if accepted == 0 {
+        return;
+    }
+    *st.op_counts.lock().unwrap().entry(group_id.to_string()).or_insert(0) += accepted as i64;
+}
+
+/// One SSE ticket per open wake stream, released when the connection drops the
+/// stream (the ticket lives in the stream's own state). `Ok(None)` when the
+/// limiter is off: no cap, exactly the behaviour before budgets existed.
+fn sse_ticket(st: &AppState, headers: &axum::http::HeaderMap) -> Result<Option<rate::StreamTicket>, Response> {
+    if !st.cfg.rate_limit_enabled {
+        return Ok(None);
+    }
+    let client = rate::client_key(headers);
+    match st.streams.try_acquire(&client, st.cfg.max_sse_per_key) {
+        Some(t) => Ok(Some(t)),
+        None => Err(detail(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Trop de streams simultanes pour ce client (max {})", st.cfg.max_sse_per_key),
+        )),
+    }
 }
 
 // --- handlers: system ---
@@ -443,6 +511,7 @@ async fn push_ops(
         .await
         .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let n_accepted = accepted.len() as i64;
+    bump_op_counts(&st, &group_id, accepted.len());
     if !accepted.is_empty() && accepted.len() <= pushmod::NOTIFY_MAX_BATCH && !body.reseed && pushmod::push_enabled(&st.push_cfg) {
         let actors: std::collections::HashSet<String> = accepted.iter().map(|o| o.actor.clone()).collect();
         let db = st.db.clone();
@@ -487,12 +556,20 @@ async fn sync_ops(
             return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, msg));
         }
     }
+    if body.ops.len() > MAX_OPS_PER_REQUEST {
+        return Err(detail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("ops: {} maximum par requete", MAX_OPS_PER_REQUEST),
+        ));
+    }
+    assert_group_capacity(&st, &group_id, body.ops.len()).await?;
     let (accepted, rows, cursor) = st
         .db
         .sync_ops(&group_id, &body.ops, body.since)
         .await
         .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let n_accepted = accepted.len() as i64;
+    bump_op_counts(&st, &group_id, accepted.len());
     if !accepted.is_empty() && accepted.len() <= pushmod::NOTIFY_MAX_BATCH && !body.reseed && pushmod::push_enabled(&st.push_cfg) {
         let actors: std::collections::HashSet<String> = accepted.iter().map(|o| o.actor.clone()).collect();
         let db = st.db.clone();
@@ -521,6 +598,10 @@ async fn sync_ops(
 struct Wake {
     rx: broadcast::Receiver<u64>,
     first: bool,
+    /// Held for the life of the stream: dropping the connection releases it.
+    /// Jamais lu — sa seule raison d'etre est son Drop quand le stream meurt.
+    #[allow(dead_code)]
+    ticket: Option<rate::StreamTicket>,
 }
 
 /// SSE wake stream for a group: `event: op` + `data: {"seq": N}` whenever new
@@ -541,8 +622,12 @@ async fn group_events(
     if let Err(resp) = check_group_token(&st, &g, &headers).await {
         return resp;
     }
+    let ticket = match sse_ticket(&st, &headers) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
     let rx = st.events.subscribe(&group_id);
-    let stream = futures_util::stream::unfold(Wake { rx, first: true }, |mut w| async move {
+    let stream = futures_util::stream::unfold(Wake { rx, first: true, ticket }, |mut w| async move {
         if w.first {
             w.first = false;
             return Some((Ok::<_, Infallible>(Event::default().comment("connected")), w));
@@ -597,6 +682,9 @@ struct MultiGroups {
 struct MultiWake {
     rx: tokio::sync::mpsc::Receiver<(String, u64)>,
     first: bool,
+    /// Compte SSE rendu a la mort du stream (voir Wake.ticket).
+    #[allow(dead_code)]
+    ticket: Option<rate::StreamTicket>,
 }
 
 async fn user_events(
@@ -659,7 +747,10 @@ async fn user_events(
     // forwarder exits when its send errors, i.e. when the client dropped the
     // stream, so no task outlives the connection.
     let (tx, rx) = tokio::sync::mpsc::channel::<(String, u64)>(1);
-    // Pin<Box<dyn Stream>>: select_all requires Unpin streams, and the
+    let ticket = match sse_ticket(&st, &headers) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };    // Pin<Box<dyn Stream>>: select_all requires Unpin streams, and the
     // unfold below is not Unpin (the broadcast Receiver is not).
     let mut streams: Vec<std::pin::Pin<Box<dyn Stream<Item = (String, u64)> + Send>>> =
         Vec::new();
@@ -695,7 +786,7 @@ async fn user_events(
             }
         }
     });
-    let stream = futures_util::stream::unfold(MultiWake { rx, first: true }, |mut w| async move {
+    let stream = futures_util::stream::unfold(MultiWake { rx, first: true, ticket }, |mut w| async move {
         if w.first {
             w.first = false;
             return Some((Ok::<_, Infallible>(Event::default().comment("connected")), w));
@@ -855,6 +946,8 @@ async fn main() {
         }),
         events: EventBus::default(),
         limiter: Arc::new(rate::Limiter::new()),
+        streams: Arc::new(rate::Streams::new()),
+        op_counts: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = build_app(state);
@@ -1026,6 +1119,8 @@ mod tests {
             }),
             events: EventBus::default(),
             limiter: Arc::new(rate::Limiter::new()),
+            streams: Arc::new(rate::Streams::new()),
+            op_counts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1215,6 +1310,8 @@ mod tests {
             }),
             events: EventBus::default(),
             limiter: Arc::new(rate::Limiter::new()),
+            streams: Arc::new(rate::Streams::new()),
+            op_counts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1254,6 +1351,8 @@ mod tests {
             }),
             events: EventBus::default(),
             limiter: Arc::new(rate::Limiter::new()),
+            streams: Arc::new(rate::Streams::new()),
+            op_counts: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1702,6 +1801,8 @@ mod tests {
             }),
             events: EventBus::default(),
             limiter: Arc::new(rate::Limiter::new()),
+            streams: Arc::new(rate::Streams::new()),
+            op_counts: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = build_app(state);
         
@@ -1876,6 +1977,97 @@ mod tests {
         for i in 0..10 {
             let res = app.clone().oneshot(get_req("/api/v1/groups/g1/ops?since=0", "7.7.7.7")).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "pull {i} throttle par le budget d'ecriture");
+        }
+    }
+
+    /// Etat avec plafonds explicites (ecrits/min, ops stockes par groupe,
+    /// streams SSE simultanes par client), limiteur ACTIVE.
+    fn test_state_caps(tag: &str, writes_per_min: u64, ops_per_group: u64, sse_per_client: u64) -> AppState {
+        let mut st = test_state(tag);
+        {
+            let cfg = Arc::make_mut(&mut st.cfg);
+            cfg.max_writes_per_min = writes_per_min;
+            cfg.max_ops_per_group = ops_per_group;
+            cfg.max_sse_per_key = sse_per_client;
+            cfg.rate_limit_enabled = true;
+        }
+        st.limiter = Arc::new(rate::Limiter::new());
+        st
+    }
+
+    /// Une seule requete d'ecriture ne peut pas charrier un stock infini :
+    /// MAX_OPS_PER_REQUEST s'applique meme quand les budgets par client sont
+    /// eteints (c'est une borne de charge, pas une cadence).
+    #[tokio::test]
+    async fn a_write_request_cannot_carry_more_than_the_batch_cap() {
+        let app = build_app(test_state("rl-batch")); // rate_limit_enabled: false
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        let ops: Vec<Value> = (0..=MAX_OPS_PER_REQUEST).map(|i| op_json(&format!("big{i}"))).collect();
+        let res = app.clone().oneshot(sync_req(json!({ "ops": ops, "since": 0 }))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "salve de {} ops acceptee", MAX_OPS_PER_REQUEST + 1);
+        // Le rattrapage hors-ligne legitime passe toujours.
+        let ok = app.clone().oneshot(sync_req(json!({ "ops": [op_json("small")], "since": 0 }))).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn group_storage_cap_refuses_the_write_that_would_cross_it() {
+        let app = build_app(test_state_caps("rl-storage", 10_000, 3, 20));
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        for i in 0..3 {
+            let res = app.clone().oneshot(sync_req_from("g1", &format!("s{i}"), "3.3.3.3")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "ecriture {i} doit passer sous le plafond");
+        }
+        let res = app.clone().oneshot(sync_req_from("g1", "s3", "3.3.3.3")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "le 4e row depasse max_ops_per_group=3");
+        // Le groupe n'est pas corrompu pour autant : les 3 rows sont lisibles.
+        let pull = app.clone().oneshot(get_req("/api/v1/groups/g1/ops?since=0", "3.3.3.3")).await.unwrap();
+        assert_eq!(pull.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(pull.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(v["ops"].as_array().expect("ops").len(), 3);
+    }
+
+    /// Un stream de reveil n'est jamais ferme par le serveur : sans compteur,
+    /// un client pouve epuiser connexions + taches + receivers.
+    #[tokio::test]
+    async fn wake_streams_are_capped_per_client_and_released_when_the_stream_dies() {
+        let st = test_state_caps("rl-sse", 10_000, 0, 1);
+        let shared = st.clone();
+        let app = build_app(st);
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+
+        let r1 = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "5.5.5.5")).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(shared.streams.active_for("5.5.5.5"), 1);
+        let r2 = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "5.5.5.5")).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS, "second stream du meme client accepte");
+        // Un autre client n'est pas penalise par les streams de celui-la.
+        let r3 = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "5.5.5.6")).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        // Lacher la reponse detruit le corps du stream, donc le ticket.
+        drop(r1);
+        drop(r2);
+        assert_eq!(shared.streams.active_for("5.5.5.5"), 0, "ticket SSE non rendu a la fermeture");
+        let r4 = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "5.5.5.5")).await.unwrap();
+        assert_eq!(r4.status(), StatusCode::OK, "la place liberee doit etre reacquise");
+        // Le stream multi-groupes est compte de la meme facon.
+        let r5 = app.clone().oneshot(get_req("/api/v1/groups/events?groups=g1", "5.5.5.5")).await.unwrap();
+        assert_eq!(r5.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(r3);
+        drop(r4);
+        drop(r5);
+        assert_eq!(shared.streams.active_for("5.5.5.5"), 0);
+    }
+
+    /// RATE_LIMIT=0 laisse les streams libres, comme avant les budgets.
+    #[tokio::test]
+    async fn sse_cap_is_off_when_the_limiter_is_off() {
+        let app = build_app(test_state("rl-sse-off")); // sse_per_client: 20 mais limiteur eteint
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        for i in 0..4 {
+            let res = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "6.6.6.6")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "stream {i} refuse alors que le limiteur est eteint");
         }
     }
 }

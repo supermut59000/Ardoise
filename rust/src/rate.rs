@@ -13,7 +13,7 @@
 //! (limits everyone a little rather than letting the box grow without bound).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Stale entries are dropped after this much idleness.
@@ -142,6 +142,61 @@ impl Limiter {
     }
 }
 
+/// Concurrent SSE streams per client (`MAX_SSE_PER_KEY`). A wake stream is
+/// never closed by the server, so an unbounded number of them is the cheapest
+/// way to exhaust a box: connections, tasks, broadcast receivers.
+/// The ticket is carried in the stream's own state, so the count is released
+/// exactly when the connection drops the stream.
+#[derive(Default)]
+pub struct Streams {
+    active: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+pub struct StreamTicket {
+    active: Arc<Mutex<HashMap<String, u32>>>,
+    client: String,
+}
+
+impl Streams {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `None` when this client is already at `max` (or the table is full).
+    pub fn try_acquire(&self, client: &str, max: u64) -> Option<StreamTicket> {
+        let max = (max.max(1)) as u32;
+        let mut m = self.active.lock().unwrap();
+        if m.len() >= MAX_BUCKETS && !m.contains_key(client) {
+            return None; // same memory ceiling as the token buckets
+        }
+        if m.get(client).copied().unwrap_or(0) >= max {
+            return None;
+        }
+        *m.entry(client.to_string()).or_insert(0) += 1;
+        Some(StreamTicket { active: self.active.clone(), client: client.to_string() })
+    }
+
+    #[cfg(test)]
+    pub fn active_for(&self, client: &str) -> u32 {
+        self.active.lock().unwrap().get(client).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for StreamTicket {
+    fn drop(&mut self) {
+        // Poisoned lock or a lost entry: the count self-heals on the next
+        // acquire, and a leaked slot only costs a refused stream.
+        if let Ok(mut m) = self.active.lock() {
+            if let Some(c) = m.get_mut(&self.client) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    m.remove(&self.client);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +296,44 @@ mod tests {
         assert_eq!(l.len(), 50);
         l.check_at(IDLE_MS, "probe", "keep-me", b); // triggers the housekeeping pass
         assert_eq!(l.len(), 1, "stale clients were not pruned: {}", l.len());
+    }
+
+    #[test]
+    fn stream_tickets_are_capped_per_client_and_released_on_drop() {
+        let s = Streams::new();
+        let a = s.try_acquire("1.1.1.1", 2).expect("first stream");
+        let b = s.try_acquire("1.1.1.1", 2).expect("second stream");
+        assert_eq!(s.active_for("1.1.1.1"), 2);
+        assert!(s.try_acquire("1.1.1.1", 2).is_none(), "third stream must be refused");
+        // Another client is untouched by that client's streams.
+        assert!(s.try_acquire("2.2.2.2", 2).is_some());
+        drop(b);
+        assert_eq!(s.active_for("1.1.1.1"), 1);
+        assert!(s.try_acquire("1.1.1.1", 2).is_some());
+        drop(a);
+    }
+
+    #[test]
+    fn dropping_every_ticket_clears_the_client_from_the_table() {
+        let s = Streams::new();
+        let tickets: Vec<_> = (0..3).filter_map(|_| s.try_acquire("3.3.3.3", 3)).collect();
+        assert_eq!(tickets.len(), 3);
+        drop(tickets);
+        assert_eq!(s.active_for("3.3.3.3"), 0);
+    }
+
+    /// Le plafond de memoire ne vaut que pour les tickets vraiment retenus : un
+    /// ticket rendu libere sa place (une connexion fermee = une place de moins).
+    #[test]
+    fn stream_table_stops_growing_past_the_memory_ceiling() {
+        let s = Streams::new();
+        let mut held = vec![s.try_acquire("a", MAX_BUCKETS as u64).expect("first")];
+        for i in 0..(MAX_BUCKETS + 100) {
+            if let Some(t) = s.try_acquire(&format!("10.1.{i}.1"), 1) {
+                held.push(t);
+            }
+        }
+        assert!(held.len() <= MAX_BUCKETS + 1, "granted {} streams for a {}-entry ceiling", held.len(), MAX_BUCKETS);
+        assert!(held.len() >= MAX_BUCKETS, "le plafond n'a jamais etre atteint : {}", held.len());
     }
 }

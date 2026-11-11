@@ -609,6 +609,19 @@ impl Db {
         Ok(v.unwrap_or(0))
     }
 
+    /// Rows stored for one group (tombstones included) — the number the
+    /// per-group storage ceiling is compared against. Called once per group per
+    /// process (main::assert_group_capacity), not on every write.
+    pub async fn count_ops(&self, group_id: &str) -> Result<i64> {
+        let gid = group_id.to_string();
+        self.with_reader(move |conn| Ok(conn.query_row(
+            "SELECT COUNT(*) FROM operations WHERE group_id = ?1",
+            params![gid],
+            |r| r.get(0),
+        )?))
+        .await
+    }
+
     /// Store incoming ops idempotently (dedup by op_id, incl. within-batch).
     /// Returns (accepted ops, current max cursor). Never mutates existing rows.
     pub async fn push_ops(&self, group_id: &str, ops: &[OperationWire]) -> Result<(Vec<OperationWire>, i64)> {
@@ -995,6 +1008,24 @@ mod tests {
         // Empty ops = pure pull.
         let (acc3, rows3, cursor3) = db.sync_ops("g1", &[], 2).await.unwrap();
         assert_eq!((acc3.len(), rows3.len(), cursor3), (0, 0, 2));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// count_ops is the input of the storage ceiling: rows per group, duplicates
+    /// never double-counted, unknown group = 0.
+    #[tokio::test]
+    async fn count_ops_counts_stored_rows_per_group_only() {
+        let p = tmp_path("countops"); let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        db.register_group("g1").await.unwrap();
+        db.register_group("g2").await.unwrap();
+        assert_eq!(db.count_ops("g1").await.unwrap(), 0);
+        db.push_ops("g1", &[op("c1", 1), op("c2", 2)]).await.unwrap();
+        db.push_ops("g2", &[op("c3", 3)]).await.unwrap();
+        db.push_ops("g1", &[op("c1", 1)]).await.unwrap(); // idempotent re-push
+        assert_eq!(db.count_ops("g1").await.unwrap(), 2);
+        assert_eq!(db.count_ops("g2").await.unwrap(), 1);
+        assert_eq!(db.count_ops("groupe-inconnu").await.unwrap(), 0);
         let _ = std::fs::remove_file(&p);
     }
 }
