@@ -1,0 +1,19 @@
+# Ardoise — minuteur de la purge (voir ardoise-purge.service).
+#
+# Minuit n'est pas le bon créneau : la purge prend le verrou d'écriture SQLite.
+# 04:15 + délai aléatoire, loin des battements de sauvegarde système.
+#
+#   sudo systemctl enable --now ardoise-purge.timer
+#   systemctl list-timers ardoise-purge.timer
+
+[Unit]
+Description=Purge mensuelle des groupes Ardoise sans activite
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=ardoise-purge.service
+
+[Install]
+WantedBy=timers.target

@@ -48,7 +48,18 @@ pub struct Sub {
 /// Unambiguous alphabet (no 0/O/1/I/L), matches the Python generator.
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
-fn now_ms() -> i64 {
+/// Activité serveur d'un groupe : la plus récente entre sa création, la dernière
+/// op reçue et le dernier heartbeat mensuel. Les trois sont nécessaires : un
+/// groupe peut être écoute sans écrire, et écrit sans etre compte actif ce mois-la.
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub group_id: String,
+    pub share_code: String,
+    pub last_activity_ms: i64,
+    pub ops: i64,
+}
+
+pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
@@ -622,6 +633,105 @@ impl Db {
         .await
     }
 
+    /// Activité serveur d'un groupe : la plus récente entre sa création, la
+    /// dernière op reçue et le dernier heartbeat mensuel (voir `stale_groups`).
+    pub async fn stale_groups(&self, cutoff_ms: i64) -> Result<Vec<Activity>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT g.id, g.share_code, g.created_at,
+                        (SELECT COALESCE(MAX(received_at), 0) FROM operations WHERE group_id = g.id),
+                        (SELECT COALESCE(MAX(first_seen), 0) FROM mau_heartbeat WHERE group_id = g.id),
+                        (SELECT COUNT(*) FROM operations WHERE group_id = g.id)
+                 FROM groups g",
+            )?;
+            let mut out: Vec<Activity> = Vec::new();
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?
+                        .max(r.get::<_, i64>(3)?)
+                        .max(r.get::<_, i64>(4)?),
+                    r.get::<_, i64>(5)?,
+                ))
+            })? {
+                let (id, share_code, last, ops) = row?;
+                if last < cutoff_ms {
+                    out.push(Activity { group_id: id, share_code, last_activity_ms: last, ops });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Supprime un groupe et ce qui accroche : son journal d'ops, ses heartbeats,
+    /// et sa mention dans les abonnements push (un abonnement qui ne pointait que
+    /// sur lui est retire, un abonnement partage avec un groupe vivant est reecrit
+    /// plutot que coupe).
+    ///
+    /// Les tombstones d'un groupe VIVANT ne sont jamais purgees : `fold.ts` pose
+    /// « DELETE IS TERMINAL », retirer une suppression ferait revivre la depense
+    /// chez les appareils qui tirent plus tard. Purger le groupe entier est sur :
+    /// un appareil qui revient dessus le re-enregistre (404 -> re-register) et
+    /// re-seme depuis sa copie locale.
+    ///
+    /// Retourne (ops supprimees, abonnements supprimes, abonnements reecrits).
+    pub async fn purge_group(&self, group_id: &str) -> Result<(i64, i64, i64)> {
+        let gid = group_id.to_string();
+        self.with_writer(move |conn| {
+            let ops = conn.execute("DELETE FROM operations WHERE group_id = ?1", params![gid])? as i64;
+            conn.execute("DELETE FROM mau_heartbeat WHERE group_id = ?1", params![gid])?;
+            conn.execute("DELETE FROM groups WHERE id = ?1", params![gid])?;
+
+            let affected: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT endpoint FROM push_subscriptions WHERE group_ids LIKE '%' || ?1 || '%' ")?;
+                let mut v = Vec::new();
+                for row in stmt.query_map(params![gid], |r| r.get::<_, String>(0))? {
+                    v.push(row?);
+                }
+                v
+            };
+            let mut removed = 0i64;
+            let mut rewritten = 0i64;
+            for endpoint in affected {
+                let raw: String = conn.query_row(
+                    "SELECT group_ids FROM push_subscriptions WHERE endpoint = ?1",
+                    params![endpoint],
+                    |r| r.get(0),
+                )?;
+                let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                let keep: Vec<String> = list.into_iter().filter(|g| g != &gid).collect();
+                if keep.is_empty() {
+                    conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", params![endpoint])?;
+                    removed += 1;
+                } else {
+                    conn.execute(
+                        "UPDATE push_subscriptions SET group_ids = ?2 WHERE endpoint = ?1",
+                        params![endpoint, serde_json::to_string(&keep)?],
+                    )?;
+                    rewritten += 1;
+                }
+            }
+            Ok((ops, removed, rewritten))
+        })
+        .await
+    }
+
+    /// Test only: rendre l'activite d'un groupe ancienne, pour pouvoir tester la
+    /// purge sans attendre un an.
+    #[cfg(test)]
+    pub async fn backdate_group_activity(&self, group_id: &str, ms: i64) -> Result<()> {
+        let gid = group_id.to_string();
+        self.with_writer(move |conn| {
+            conn.execute("UPDATE groups SET created_at = ?2 WHERE id = ?1", params![gid, ms])?;
+            conn.execute("UPDATE operations SET received_at = ?2 WHERE group_id = ?1", params![gid, ms])?;
+            conn.execute("UPDATE mau_heartbeat SET first_seen = ?2 WHERE group_id = ?1", params![gid, ms])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Store incoming ops idempotently (dedup by op_id, incl. within-batch).
     /// Returns (accepted ops, current max cursor). Never mutates existing rows.
     pub async fn push_ops(&self, group_id: &str, ops: &[OperationWire]) -> Result<(Vec<OperationWire>, i64)> {
@@ -1026,6 +1136,85 @@ mod tests {
         assert_eq!(db.count_ops("g1").await.unwrap(), 2);
         assert_eq!(db.count_ops("g2").await.unwrap(), 1);
         assert_eq!(db.count_ops("groupe-inconnu").await.unwrap(), 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    const YEAR_MS: i64 = 365 * 86_400_000;
+
+    #[tokio::test]
+    async fn stale_groups_are_only_those_without_any_activity_since_the_cutoff() {
+        let p = tmp_path("stale"); let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        db.register_group("fresh").await.unwrap();
+        db.register_group("ancient").await.unwrap();
+        db.push_ops("fresh", &[op("f1", 1)]).await.unwrap();
+        db.push_ops("ancient", &[op("a1", 1)]).await.unwrap();
+        db.backdate_group_activity("ancient", now_ms() - 2 * YEAR_MS).await.unwrap();
+
+        let stale = db.stale_groups(now_ms() - YEAR_MS).await.unwrap();
+        assert_eq!(
+            stale.iter().map(|a| a.group_id.as_str()).collect::<Vec<_>>(),
+            vec!["ancient"],
+            "un groupe actif ne doit pas etre candidate a la purge"
+        );
+        assert_eq!(stale[0].ops, 1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Un groupe qu'on ecoute (heartbeat) mais ou on n'ecrit pas reste vivant.
+    #[tokio::test]
+    async fn a_listened_to_group_is_not_stale_even_with_no_writes() {
+        let p = tmp_path("stale-heartbeat"); let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        db.register_group("watched").await.unwrap();
+        db.backdate_group_activity("watched", now_ms() - 2 * YEAR_MS).await.unwrap();
+        assert_eq!(db.stale_groups(now_ms() - YEAR_MS).await.unwrap().len(), 1);
+
+        db.heartbeat("watched").await; // une requete authentiee ce mois-ci
+        assert_eq!(db.stale_groups(now_ms() - YEAR_MS).await.unwrap().len(), 0, "heartbeat ignore comme activite");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn purge_group_removes_its_log_heartbeats_and_subscription_mentions() {
+        let p = tmp_path("purge"); let _ = std::fs::remove_file(&p);
+        let db = open(&p).unwrap();
+        db.register_group("g1").await.unwrap();
+        db.register_group("g2").await.unwrap();
+        db.push_ops("g1", &[op("p1", 1), op("p2", 2)]).await.unwrap();
+        db.push_ops("g2", &[op("p3", 3)]).await.unwrap();
+        db.heartbeat("g1").await;
+        db.heartbeat("g2").await;
+        db.upsert_sub(&Sub {
+            endpoint: "https://push/a".into(),
+            p256dh: "k".into(),
+            auth: "k".into(),
+            device_id: "d1".into(),
+            group_ids: vec!["g1".into()],
+        })
+        .await
+        .unwrap();
+        db.upsert_sub(&Sub {
+            endpoint: "https://push/b".into(),
+            p256dh: "k".into(),
+            auth: "k".into(),
+            device_id: "d2".into(),
+            group_ids: vec!["g1".into(), "g2".into()],
+        })
+        .await
+        .unwrap();
+
+        let (ops, removed, rewritten) = db.purge_group("g1").await.unwrap();
+        assert_eq!((ops, removed, rewritten), (2, 1, 1));
+        assert!(db.get_group("g1").await.unwrap().is_none(), "le groupe est parti");
+        assert_eq!(db.count_ops("g1").await.unwrap(), 0);
+        assert_eq!(db.count_ops("g2").await.unwrap(), 1, "le voisin n'est pas touche");
+        assert!(db.get_group("g2").await.unwrap().is_some());
+
+        let subs = db.list_subs().await.unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].endpoint, "https://push/b");
+        assert_eq!(subs[0].group_ids, vec!["g2".to_string()], "l'abonnement partage devait etre reecrit, pas coupe");
         let _ = std::fs::remove_file(&p);
     }
 }

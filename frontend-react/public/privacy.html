@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ardoise — politique de confidentialité</title>
+    <meta name="description" content="Ce que l'app Ardoise stocke, où, combien de temps, et comment le supprimer." />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7fa;
+        --fg: #14181f;
+        --muted: #5b6472;
+        --card: #ffffff;
+        --line: #e2e6ee;
+        --accent: #4d5ce0;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b0d10;
+          --fg: #eef1f6;
+          --muted: #99a3b2;
+          --card: #14171c;
+          --line: #262b33;
+          --accent: #97a5ff;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      main { max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+      h1 { font-size: 1.75rem; margin: 0 0 .25rem; }
+      .updated { color: var(--muted); font-size: .875rem; margin-bottom: 2rem; }
+      h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+      p, li { margin: .4rem 0; }
+      ul { padding-left: 1.25rem; }
+      table { width: 100%; border-collapse: collapse; margin: .75rem 0; font-size: .95rem; }
+      th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { color: var(--muted); font-weight: 600; }
+      code { background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 0 .3rem; }
+      .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.1rem; }
+      a { color: var(--accent); }
+      footer { margin-top: 3rem; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Ardoise — politique de confidentialité</h1>
+      <p class="updated">Version du 11 novembre 2026. S'applique à l'application web et à
+        l'application mobile (Android) installées depuis <code>ardoise.ouiouibaguette.fr</code>.</p>
+
+      <h2>1. Qui édite et qui héberge</h2>
+      <p>Ardoise est un service personnel, auto-hébergé par l'auteur du projet
+        <!-- REMPLACEZ par le nom / la dénomination que vous assumez publiquement. -->
+        <em>OuiOuiBaguette</em>. Les données sont stockées sur une machine
+        privée située en France, desservie en HTTPS (Let's Encrypt, TLS 1.3, HSTS).
+        Aucun hébergeur tiers, aucun CDN, aucun service d'analyse.</p>
+      <p class="card">Contact confidentialité&nbsp;:
+        <!-- CONFIRMEZ cette adresse avant la publication des stores. -->
+        <a href="mailto:contact@ouiouibaguette.fr">contact@ouiouibaguette.fr</a></p>
+
+      <h2>2. Ce que fait l'application</h2>
+      <p>Ardoise permet de suivre des dépenses partagées dans un groupe (courses, voyages,
+        coloc…). L'application fonctionne <strong>hors-ligne par défaut</strong> : créer un
+        groupe ne l'envoie nulle part. Ce sont les <em>partages</em> qui enregistrent le groupe
+        sur le serveur, pour que les autres membres le voient.</p>
+
+      <h2>3. Données stockées sur le serveur</h2>
+      <table>
+        <tr><th>Donnée</th><th>Quand</th><th>But</th></tr>
+        <tr><td>Nom du groupe, identifiant et code de partage</td><td>Quand vous partagez un groupe</td><td>Permettre aux membres de le rejoindre</td></tr>
+        <tr><td>Dépenses, participants, liquidations (montants, dates, titres, catégories, notes saisies)</td><td>Sur chaque écriture d'un membre d'un groupe partagé</td><td>Synchroniser le groupe entre les appareils</td></tr>
+        <tr><td>Compteur mensuel «&nbsp;groupes actifs&nbsp;»</td><td>Une ligne par groupe et par mois, à la première requête authentifiée</td><td>Afficher la fréquentation du service. Aucun identifiant de personne, aucun appareil</td></tr>
+        <tr><td>Total des dons du mois</td><td>Saisi manuellement par l'administrateur</td><td>Afficher la cagnotte de financement de l'infra</td></tr>
+        <tr><td>Abonnements de notification (URL du service de push, clés de chiffrement)</td><td>Sur le web, si vous activez les notifications</td><td>Prévenir les membres d'une nouvelle écriture</td></tr>
+        <tr><td>Logs serveur (requêtes HTTP)</td><td>En continu</td><td>Débogage ; suppression périodique</td></tr>
+      </table>
+
+      <h2>4. Ce qui n'est PAS collecté</h2>
+      <ul>
+        <li>Publicité : aucune. Traceurs, cookies de mesure, analytics : aucun.</li>
+        <li>Aucun SDK tiers dans l'application (ni Firebase, ni Google Analytics, ni Meta).</li>
+        <li>Pas de nom, d'e-mail, de numéro de téléphone, de photographie, de localisation.</li>
+        <li>Pas de compte : il n'y a pas d'inscription, donc rien à supprimer côté identité.</li>
+        <li>Sur mobile, l'application ne demande que deux autorisations&nbsp;: accès réseau
+          (l'API) et vibration (retour haptique).</li>
+      </ul>
+
+      <h2>5. Clés, accès, sécurité</h2>
+      <ul>
+        <li>Chaque groupe possède un <strong>jeton secret</strong> créé par le serveur. Il ne
+          donne accès qu'à ce groupe.</li>
+        <li>Le <strong>code de partage</strong> (8 caractères, QR ou texte) est le secret du
+          groupe&nbsp;: quiconque le connaît peut rejoindre ce groupe. Ne le publiez pas.</li>
+        <li>Une <strong>clé d'instance publique</strong> est embarquée dans l'application. Elle
+          ouvre l'API mais ne donne <em>aucun</em> droit d'administration&nbsp;: les endpoints
+          de gestion exigent une clé privée distincte, que l'application ne contient pas.</li>
+        <li>Trafic chiffré en TLS&nbsp;1.3 ; le HTTP en clair n'est autorisé que vers une
+          adresse d'émulateur de développement, jamais vers la production.</li>
+        <li>Les montants ne sont jamais interprétés&nbsp;: Ardoise ne banque rien, ne prélève rien.</li>
+      </ul>
+
+      <h2>6. Sauvegardes sur le téléphone</h2>
+      <p>La sauvegarde Android de l'application est <strong>désactivée</strong>
+        (<code>allowBackup=false</code>, règles d'extraction vides pour la sauvegarde cloud et
+        le transfert appareil→appareil). Les jetons de groupe et les données de l'application ne
+        sont donc copiés ni dans le compte Google ni sur un nouveau téléphone.</p>
+      <p>Conséquence assumée&nbsp;: un téléphone perdu ne se restaure pas tout seul. Pour un
+        groupe <em>partagé</em>, il suffit de le rejoindre à nouveau avec son code de partage.
+        Pour un groupe <em>local</em> (jamais partagé), la sauvegarde est l'export JSON ou CSV
+        depuis le menu de l'application.</p>
+
+      <h2>7. Combien de temps, et comment supprimer</h2>
+      <ul>
+        <li>Supprimer un groupe dans l'application écrit une <em>suppression</em> dans le journal
+          partagé&nbsp;: le groupe et ses dépenses disparaissent pour tous les membres.</li>
+        <li>Supprimer une dépense fonctionne de la même façon, immédiatement pour tout le monde.</li>
+        <li>Une maintenance serveur supprime les groupes sans aucune activité depuis
+          <strong>12 mois</strong> (ni écriture, ni consultation), ainsi que leurs abonnements de
+          notification. Cette maintenance est consignée dans le dépôt
+          (<code>ardoise purge</code>) et planifiée par un minuteur systemd.</li>
+        <li>Demande d'effacement anticipée&nbsp;: écrivez à l'adresse du §1 en précisant le code
+          ou l'identifiant du groupe. Réponse et exécution sous 30 jours.</li>
+        <li>Le journal des écritures est append-only&nbsp;: une écriture supprimée laisse une
+          trace de suppression (sans le contenu) tant que le groupe existe, pour que tous les
+          appareils convergent.</li>
+      </ul>
+
+      <h2>8. Dons</h2>
+      <p>Ardoise est gratuit. Un lien de don vers <em>PayPal</em> peut être proposé depuis le
+        panneau « Dons &amp; stats ». Le don est effectué sur le site de PayPal&nbsp;: PayPal est
+        seul responsable des données de paiement (compte, carte, coordonnées). Ardoise ne reçoit,
+        ne voit et ne stocke aucun détail de paiement — seulement le total mensuel saisi par
+        l'administrateur.</p>
+
+      <h2>9. Vos droits (RGPD)</h2>
+      <p>Vous pouvez demander l'accès, la rectification, l'effacement ou l'opposition au
+        traitement de vos données, et en récupérer une copie (export JSON/CSV intégré). Écrivez à
+      l'adresse du §1. Vous pouvez aussi saisir la <a href="https://www.cnil.fr/">CNIL</a>.</p>
+      <p>Ardoise n'est pas un service destiné aux mineurs de moins de 15 ans.</p>
+
+      <h2>10. Changements</h2>
+      <p>Cette page est versionnée dans le dépôt du projet. Toute modification est datée ici et
+        annoncée dans l'application quand elle change la façon dont les données sont traitées.</p>
+
+      <footer>Ardoise — <a href="https://ardoise.ouiouibaguette.fr/">ardoise.ouiouibaguette.fr</a>
+        · version 1.0.0 · page de confidentialité v2026-11-11</footer>
+    </main>
+  </body>
+</html>

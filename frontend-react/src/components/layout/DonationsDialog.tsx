@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Heart, HandCoins, Users } from 'lucide-react'
-import { Capacitor } from '@capacitor/core'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { getStats, SyncError, type AppStats } from '@/sync/client'
 import { promptForApiKey, AUTH_SUCCESS_EVENT } from '@/lib/auth'
 import { formatCents } from '@/lib/format'
+import { openExternalUrl } from '@/lib/external'
 
 /**
  * Donation link. Empty string = the CTA is hidden and the panel only shows
@@ -14,19 +14,11 @@ import { formatCents } from '@/lib/format'
 export const DONATION_URL = 'https://paypal.me/wiwibaguette'
 
 /**
- * Open the donation page outside the app.
- * Native (Android): Chrome Custom Tab via @capacitor/browser — a real browser
- * tab, so the PayPal login works and the app keeps its own session.
- * Web: plain new tab. window.open alone would be swallowed by the WebView.
+ * Open the donation page outside the app (Chrome Custom Tab on Android, new
+ * tab on the web) — the shared implementation lives in lib/external.
  */
 export async function openDonation(url = DONATION_URL): Promise<void> {
-  if (!url) return
-  if (Capacitor.isNativePlatform()) {
-    const { Browser } = await import('@capacitor/browser')
-    await Browser.open({ url, presentationStyle: 'popover' })
-    return
-  }
-  window.open(url, '_blank', 'noopener')
+  await openExternalUrl(url)
 }
 
 /**

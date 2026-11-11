@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use wire::{
@@ -935,6 +935,10 @@ async fn main() {
     if args.get(1).map(String::as_str) == Some("ece-cross") {
         ece_cross(&args);
     }
+    if args.get(1).map(String::as_str) == Some("purge") {
+        purge_mode(&args).await;
+        return;
+    }
     let cfg = load_config();
     let db = db::open(&cfg.data_file).expect("failed to open database");
     let state = AppState {
@@ -1062,6 +1066,50 @@ fn build_app(state: AppState) -> Router {
         )
         .layer(cors)
         .with_state(state)
+}
+
+/// `ardoise purge [--inactive-days N] [--apply]` — la maintenance qui fait
+/// exister la phrase « vos donnees sont supprimees » de la politique de
+/// confidentialite. SANS `--apply` il ne fait que reporter : la suppression est
+/// un choix explicite, pas un defaut. A lancer avec le meme environnement que le
+/// service (DATA_FILE), voir deploy/ardoise-purge.timer.
+async fn purge_mode(args: &[String]) {
+    let cfg = load_config();
+    let days: i64 = args
+        .iter()
+        .position(|a| a == "--inactive-days")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(365);
+    let apply = args.iter().any(|a| a == "--apply");
+    let db = db::open(&cfg.data_file).expect("failed to open database");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let cutoff = now - days * 86_400_000;
+    let stale = db.stale_groups(cutoff).await.expect("stale_groups");
+    println!("ardoise purge : {} groupe(s) sans activite serveur depuis {days} jour(s)", stale.len());
+    for a in &stale {
+        println!(
+            "  id={} code={} ops={} derniere_activite_ms={}",
+            a.group_id, a.share_code, a.ops, a.last_activity_ms
+        );
+    }
+    if !apply {
+        println!("dry-run : rien n'a ete supprime. Relancer avec --apply.");
+        return;
+    }
+    let (mut ops, mut subs) = (0i64, 0i64);
+    for a in &stale {
+        match db.purge_group(&a.group_id).await {
+            Ok((o, r, w)) => {
+                ops += o;
+                subs += r;
+                println!("  purge {} : {} ops, {} abonnements supprimes, {} reecrits", a.group_id, o, r, w);
+            }
+            Err(e) => eprintln!("  purge {} echouee : {}", a.group_id, e),
+        }
+    }
+    println!("{} groupe(s) purge(s), {} ops supprimees, {} abonnements supprimes", stale.len(), ops, subs);
 }
 
 #[cfg(test)]

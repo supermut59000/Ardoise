@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Plus, Wallet, ChevronRight, Menu, Sun, Moon, Download, Upload, LogIn, DownloadCloud, KeyRound, Users, Bell, BellOff, Heart } from 'lucide-react'
+import { Plus, Wallet, ChevronRight, Menu, Sun, Moon, Download, Upload, LogIn, DownloadCloud, KeyRound, Users, Bell, BellOff, Heart, ShieldCheck } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -25,6 +25,7 @@ import { AUTH_SUCCESS_EVENT, promptForApiKey } from '@/lib/auth'
 import { avatarColor } from '@/lib/avatar'
 import { exportAllJson, importJsonExport } from '@/lib/export'
 import { formatCents } from '@/lib/format'
+import { openExternalUrl, privacyUrl } from '@/lib/external'
 import { tapFeedback } from '@/lib/haptics'
 
 export function Groups() {
@@ -167,6 +168,10 @@ export function Groups() {
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setDonationsOpen(true)}>
               <Heart /> Dons &amp; stats
+            </DropdownMenuItem>
+            {/* Apple 5.1.1(i) : la politique doit etre accessible DANS l'app */}
+            <DropdownMenuItem onSelect={() => void openExternalUrl(privacyUrl(), 'fullscreen')}>
+              <ShieldCheck /> Confidentialite &amp; donnees
             </DropdownMenuItem>
             {push.state === 'off' && (
               <DropdownMenuItem onSelect={() => void push.enable()} disabled={push.busy}>

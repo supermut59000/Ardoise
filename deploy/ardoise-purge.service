@@ -1,0 +1,32 @@
+# Ardoise — maintenance de purge (RGPD) : TEMPLATE (comme ardoise.service).
+#
+# Ce que fait ce service :
+#   ardoise purge --inactive-days 365 --apply
+# supprime les groupes sans AUCUNE activité serveur depuis 365 jours (ni écriture,
+# ni heartbeat mensuel), leur journal d'ops, leurs heartbeats, et leur mention dans
+# les abonnements push. Sans --apply il ne fait que lister : Premier run = sans --apply,
+# pour voir la liste avant de couper.
+#
+# Pas de clé API ici : la purge ouvre la base directement, elle ne passe pas par HTTP.
+# DATA_FILE doit être celui du service ardoise, sinon le purge d'une autre base.
+#
+# Install (sur la machine qui sert Ardoise) :
+#   sudo cp deploy/ardoise-purge.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl start  ardoise-purge.service      # dry-run d'abord (sans --apply)
+#   sudo journalctl -u ardoise-purge.service --no-pager
+#   # puis, quand la liste est acceptable : passer la ligne ExecStart en --apply
+#   sudo systemctl enable --now ardoise-purge.timer
+
+[Unit]
+Description=Ardoise — purge des groupes sans activite (maintenance)
+After=ardoise.service
+
+[Service]
+Type=oneshot
+User=mathis
+WorkingDirectory=/home/mathis/Ardoise
+Environment=DATA_FILE=/home/mathis/ardoise-data/ardoise.db
+# Dry-run par défaut : volontaire. Passer la ligne en "--apply" seulement après
+# avoir lu la liste des candidats dans le journal.
+ExecStart=/home/mathis/Ardoise/rust/target/release/ardoise purge --inactive-days 365
