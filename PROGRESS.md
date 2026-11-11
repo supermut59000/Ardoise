@@ -1,5 +1,12 @@
 # PROGRESS — App mobile Ardoise + panneau Dons (2026-07)
 
+> **2026-11-11 — audit mise en prod stores** : voir `context/09_store-launch.md`
+> (Play Store + App Store iOS + durcissement secu/bugs). Fait : 33/33 cargo, 200/200 vitest,
+> `bundleRelease` OK, `bundletool validate` AAB = 0 warning/0 erreur, AAB aligné sur le code
+> courant (hash `index-D5AlneTw.js`). Blocages : prod backend plus vieux que `a19646a`
+> (pas de `capacity_tiers` dans `/system/stats`), aucune politique de confidentialité, aucun
+> rate limiting, `allowBackup=true` sans `dataExtractionRules`, rien de côté iOS.
+
 ## Objectif
 1. Backend Rust : compteur MAU (option B, table `mau_heartbeat`) + endpoint `GET /api/v1/system/stats` (+ admin dons).
 2. Frontend : panneau Dons dans le menu (deux barres : utilisateurs/mois + dons/mois), partagé web & mobile.
