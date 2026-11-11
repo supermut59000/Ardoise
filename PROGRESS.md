@@ -34,20 +34,89 @@
 - Dons : montants maintenus à la main côté serveur (admin endpoint `POST /system/stats/donations` derrière le mot de passe instance). Objectifs barres : `users_goal` (défaut 100) et `donations_goal` (défaut 50 €) en colonnes `server_meta`.
 - Compteur MAU = `INSERT OR IGNORE` dans `check_group_token` (chaque requête authifiée groupe : sync/pull/push/events).
 
-## Suite (ordre)
+## Fait — durcissement pré‑store (2026‑11‑11, 4 commits, avant toute upload Play)
+
+Décisions prises ce jour : iOS **reporté** (ni Mac ni runner CI) ; bouton de don **conservé**
+dans les builds stores (risque Play §4 / Apple 3.1.1 assumé) ; **durcir avant d'uploader** ;
+le serveur a été mis à jour par l'utilisateur (`capacity_tiers` présent dans `/system/stats`,`users_capacity=80000`, APP_KEY refusé sur l'admin → 403).
+
+1. **`7ef36a0` — budgets par client** (`rust/src/rate.rs`) : token buckets par (scope, client)
+   pour les 4 quotas qui étaient déclarés et **jamais lus**. Identité = **dernière** entrée de
+   `X-Forwarded-For` (celle que Caddy ajoute) → les entrées qu'un attaquant invente ne l'exonèrent
+   pas (test dédié). Plafond de 5000 buckets + repli sur un budget partagé (des XFF aléatoires ne
+   font plus grossir la mémoire). 429 + `Retry-After`. Côté client : `RateLimitedError` + cooldown
+   module-wide honore `Retry-After` (clampé à 2 min), donc une salve 429 ne tourne pas en boucle.
+   + `ct_eq` à la place de `token != g.group_token`.
+2. **`1658e58` — plafonds de charge** : `MAX_OPS_PER_REQUEST` (5000, 413), `MAX_OPS_PER_GROUP`
+   réellement appliqué (`db::count_ops`, compte lazy), `MAX_SSE_PER_KEY` = streams SSE simultanés
+   par client (ticket dans l'état du stream → rendu à la fermeture de la connexion).
+   Piège trouvé : un `MutexGuard` std tenu par-dessus un `.await` (temporaire du scrutinee de
+   `match`) rend la future non-Send → axum rejette l'handler avec un E0277 muet.
+3. **`af7cfdf` — backup Android** : `allowBackup="false"` + `xml/data_extraction_rules.xml`
+   (cloud-backup ET device-transfer vides). Les `sk_g_…` et la clé d'instance ne partent plus dans
+   le cloud Google ni sur un nouvel appareil. Vérifié **dans l'APK** (aapt2 xmltree + resources),
+   pas seulement dans la source. Compensation : l'export (rendu fonctionnel en natif, point 4).
+4. **`7c1db17` — pages légale + purge** : `frontend-react/public/privacy.html` (le domaine ne
+   servait que le fallback SPA avant), item de menu « Confidentialité & données » →
+   `lib/external.privacyUrl()` (dans la WebView l'app vit sur `https://localhost` : l'URL est
+   déduite de l'origine de l'API, jamais relative), `ardoise purge [--inactive-days N] [--apply]`
+   (dry-run par défaut) + `deploy/ardoise-purge.{service,timer}`. Les tombstones d'un groupe
+   VIVANT ne sont jamais purgées (fold : DELETE IS TERMINAL).
+   ⚠️ **Deux champs à confirmer dans privacy.html** (marqués en commentaire HTML) : l'adresse de
+   contact et la dénomination de l'éditeur.
+5. **`43aec13` — bugs mobile corrigés** : BACK ferme l'overlay ouvert (Escape sur `document`,
+   Radix se ferme seul) → history.back → `App.minimizeApp()` ; export JSON/CSV qui ne faisait
+   **rien** en WebView (`Blob` + `<a download>`) → `Filesystem.writeFile` (Documents, repli Data
+   sans permission) + `Share.share` via le FileProvider. Permissions de l'APK inchangées
+   (INTERNET + VIBRATE seulement) malgré les 3 plugins ajoutés.
+6. **Chain de release** : `scripts/release-mobile.sh` (verrou arbre propre → tests → versionCode/
+   versionName dans build.gradle → bundleRelease → `bundletool validate` → aapt2 badging →
+   apksigner (refuse la clé debug) → artefacts nommés + `dist/Ardoise-vX.release.json` avec le
+   commit exact → `android/version_code`), `scripts/verify.sh` (gate local),
+   `.forgejo/workflows/ci.yml` (demande un runner Forgejo) .
+
+Compteurs : **cargo 58/58** (33 → 58), **vitest 223/223** (200 → 223), tsc propre, build release
+0 warning, `bundletool validate` exit 0 sur l'AAB avec plugins.
+
+## Suite (ordre) — chantier 14 et reste de la mise en prod
+
+1. [ ] Confirmer contact + éditeur dans `privacy.html`, déployer (redeploy serveur : la prod ne
+     sert pas encore `privacy.html` ni les nouveaux quotas Rust).
+2. [ ] Sur le serveur : `git pull` + `scripts/deploy.sh`, puis `sudo cp deploy/ardoise-purge.*`
+     + dry-run (`systemctl start ardoise-purge.service`) avant de passer à `--apply`.
+     Ajouter le throttle Caddy en defense-in-depth (le Rust compte la dernière entrée XFF).
+3. [ ] Régler le keystore : `chmod 600 ~/.keys/ardoise-upload.jks frontend-react/android/key.properties`
+     + backup hors ligne (le `.jks` est en 644, lisible par n'importe quel process).
+4. [ ] Runner Forgejo (ou GitHub Actions) pour que `.forgejo/workflows/ci.yml` tourne vraiment.
+5. [ ] Fiche Play : Data safety, classification, captures (téléphone **et** tablette), icône 512,
+     graphic vedette, Play App Signing, e-mail support. Voir `context/09_store-launch.md` §3.
+6. [ ] Test de l'app contre la **vraie** prod (jamais fait : les tests visaient `10.0.2.2`),
+     critères : panneau Dons affiche « capacité 80 000 », BACK ferme les dialogues, export
+     partageable depuis le Share sheet, 429 géré proprement.
+7. [ ] Chiffres à surveiller après exposition publique : `MAX_RESOLVES_PER_MIN` (30),
+     `MAX_WRITES_PER_MIN` (60), `MAX_GROUPS_PER_KEY` (100/h), `MAX_OPS_PER_GROUP` (500 000),
+     `MAX_SSE_PER_KEY` (20) — réglables par env dans l'unité systemd sans redéploiement de code.
+
+### Historique — checklist v1 (figée 2026‑11‑11)
+
 1. [x] PROGRESS.md
-2. [ ] Backend heartbeat + stats + tests cargo
-3. [ ] Frontend panneau Dons + tests vitest + build
-4. [ ] Scaffolding Capacitor (config, MainActivity insets, styles, icônes, keystore)
+2. [x] Backend heartbeat + stats + tests cargo
+3. [x] Frontend panneau Dons + tests vitest + build
+4. [x] Scaffolding Capacitor (config, MainActivity insets, styles, icônes, keystore)
 5. [x] Build mobile test (VITE_API_URL=http://10.0.2.2:8065/api/v1) + backend local (API_KEY=localtest, DB /tmp/ardoise-mobile.db)
 6. [x] Émulateur Android 14 (1080x2400) : E2E complet — création groupe, partage → 401 → mot de passe localtest → enregistré (QR 98KA62J4), panneau Dons light+dark avec vraies données (2 users / 12,50 €), heartbeat vérifié côté DB. Captures /tmp/ardoise-test/14-*.
 7. [x] Émulateur Android 16 (1080x1920) : E2E complet — même parcours, 3e groupe enregistré, panneau Dons light+dark (3 users / 12,50 €), edge-to-edge OK les deux modes. Captures /tmp/ardoise-test/16-*.
 8. [x] Build prod + AAB signé : `dist/Ardoise-v1.0.0.aab` (Play Store) + `dist/Ardoise-v1.0.0.apk` (sideload). Vérifs : aapt2 badging (fr.ouiouibaguette.ardoise, versionCode 1, 1.0.0, targetSdk 36), apksigner APK = SHA-256 F2:18:67:B6… (keystore Ardoise), URL prod `https://Ardoise.ouiouibaguette.fr/api/v1` confirmée dans le bundle AAB. (apksigner ne vérifie pas le format .aab lui-même — même signingConfig que l'APK.)
 9. [x] Commits : 5ccebf1 (rust), eea24ab (frontend), 9f46e2f (android + PROGRESS.md). WIP du user non touché.
-10. [ ] **À faire quand `pi` est joignable** : `git push origin master` + `sh scripts/deploy.sh` sur le serveur → l'UI Dons s'allume sur la prod (l'app dégrade proprement d'ici là : « Stats indisponibles »). Penser à ajouter `https://localhost` dans `CORS_ORIGINS` du service pour le SSE temps réel dans l'app (sinon fallback polling 20 s, ça marche quand même).
-11. [ ] Choisir le lien de don (Ko-fi/Liberapay…) → constante `DONATION_URL` dans `DonationsDialog.tsx` (bouton « Faire un don ») — ou le mettre server-side.
+10. [x] Déploiement serveur — **fait le 2026‑11‑11** : `/system/stats` renvoie `capacity_tiers`,
+     `next_tier_at`, `users_capacity=80000` ; APP_KEY acceptée, refusée sur l'admin (403).
+     (`CORS_ORIGINS` doit contenir `https://localhost` pour le SSE dans l'app, sinon polling 20 s.)
+11. [x] Lien de don choisi : `DONATION_URL = https://paypal.me/wiwibaguette` (bouton dans le
+     panneau Dons ; décision 2026‑11‑11 : conservé dans les builds stores, risque assumé).
 12. [ ] Suivi des dons : `curl -X POST .../api/v1/system/stats/donations -H "X-API-Key: <mdp>" -d '{"amount": 12.5}'` (par mois).
-13. [ ] Futurs (hors scope v1) : bridge push natif (@capacitor/push-notifications), interception BACK pour les dialogs, objectifs de barres modifiables server-side.
+13. [ ] Futurs (hors scope v1) : bridge push natif (`@capacitor/push-notifications` + APNs côté
+     Rust). FAITS depuis : interception BACK des dialogues (`lib/back-button.ts`), objectifs de
+     barres server-side (`capacity_tiers`).
 
 ## Warnings Rust (pushmod) — nettoyés
 - Les 8 warnings venaient de `generic-array 0.14.9`, qui marque tout son crate `deprecated(note = "please upgrade to generic-array 1.x")` : chaque chemin vers `GenericArray` (import, `clone_from_slice`, `from_slice`, `as_slice`) déclenche le lint.
