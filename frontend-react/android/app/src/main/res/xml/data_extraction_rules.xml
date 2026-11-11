@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Rien n'est sauvegarde dans le cloud Android, rien n'est transfere vers un
+     nouvel appareil.
+
+     Pourquoi : les donnees de l'app vivent dans le stockage de la WebView
+     (localStorage + IndexedDB), donc les JETONS DE GROUPE `sk_g_…` et la cle
+     d'instance y sont en clair. `allowBackup="true"` (le defaut de Capacitor,
+     herite du template) les envoyait dans la sauvegarde cloud Google et dans la
+     copie appareil->appareil, sans que personne ne l'ait decide.
+
+     Compensations : les groupes PARTAGES sont deja sur le serveur (ils se
+     recuperent avec le code de partage) ; les groupes locaux non partages
+     se recoverent par l'export JSON (menu du groupe). C'est aussi pour cela
+     que l'export doit fonctionner en natif.
+
+     `allowBackup="false"` rend deja ces regles inoffensives ; elles sont
+     declarees explicitement parce que le defaut de `dataExtractionRules` (API 31+)
+     est "tout inclure" des qu'un backup est active, et qu'un futur allowBackup
+     remis a true ne doit pas ré-exposer les tokens par inadvertance. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </device-transfer>
+</data-extraction-rules>
