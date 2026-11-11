@@ -78,6 +78,18 @@ le serveur a été mis à jour par l'utilisateur (`capacity_tiers` présent dans
 Compteurs : **cargo 58/58** (33 → 58), **vitest 223/223** (200 → 223), tsc propre, build release
 0 warning, `bundletool validate` exit 0 sur l'AAB avec plugins.
 
+## Artefact prêt (Play) — 2026‑11‑11
+
+- `dist/Ardoise-v1.0.0-1.aab` (upload Play) + `.apk` (sideload), sha256 et commit consignés dans
+  `dist/Ardoise-v1.0.0.release.json`.
+- Vérifications passées sur **l'artefat** : `bundletool validate` sans alerte, `aapt2` applicationId
+  / versionCode 1 / versionName 1.0.0 / **targetSdk 36**, `allowBackup=false` +
+  `dataExtractionRules` présents, signature `CN=Ardoise` SHA‑256 `f21867b6…` (cle release, pas debug).
+- ⚠️ Ce build a été fait avec `--allow-dirty` (ton WIP invite/use-sync/engine dans l'arbre) : **le
+  vrai upload sort d'un run sans ce flag**, donc d'un arbre commité, sinon le `release.json`
+  promet un commit qui ne contient pas ce qui est réellement dans l'AAB.
+- `scripts/verify.sh` : **tout vert** (58/58 cargo, 223/223 vitest, tsc, build web, 2 AAB valides).
+
 ## Suite (ordre) — chantier 14 et reste de la mise en prod
 
 1. [ ] Confirmer contact + éditeur dans `privacy.html`, déployer (redeploy serveur : la prod ne
