@@ -8,10 +8,13 @@ import './index.css'
 import App from './App.tsx'
 import { ThemedToaster } from '@/components/ui/sonner'
 import { requestPersistentStorage } from '@/lib/persist'
+import { registerBackButton } from '@/lib/back-button'
 
 // Data is local-first via Dexie's live queries (no react-query needed).
 // The service worker is registered by <PwaPrompt/> (so it can also prompt for updates).
 void requestPersistentStorage()
+// BACK sur Android : fermer le dialogue ouvert avant de quitter l'app.
+registerBackButton()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

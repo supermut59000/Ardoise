@@ -190,7 +190,13 @@ export function Groups() {
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => { void exportAllJson() }}>
+            <DropdownMenuItem
+              onSelect={() => {
+                void exportAllJson().catch((e) =>
+                  toast.error(`Export impossible : ${e instanceof Error ? e.message : String(e)}`),
+                )
+              }}
+            >
               <Download /> Exporter toutes les donnees (JSON)
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => importInput.current?.click()}>

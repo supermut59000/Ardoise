@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core'
 import { db, ingestOps, type ArdoiseDB } from '@/db/dexie'
 import { activeExpenses, activeMembers, foldOps } from '@/sync/fold'
 import { computeOwed } from '@/domain/split'
@@ -182,9 +183,38 @@ export function buildCsvExport(members: Member[], expenses: Expense[]): string {
   return [header, ...rows].map((r) => r.map(csvField).join(';')).join('\n')
 }
 
-// ---- Download wrappers (browser only) ----
+// ---- Download wrappers ----
 
-function download(filename: string, mime: string, text: string): void {
+/**
+ * Ecrire le fichier, sur les deux plateaux.
+ *
+ * Web : Blob + `<a download>`.
+ *
+ * Native : la WebView Capacitor ne gere ni l'URL `blob:` ni l'attribut
+ * `download` — le bouton ne faisait RIEN dans l'app (le seul point de sortie
+ * des donnees etait donc muet, et la sauvegarde Android est desactivee depuis,
+ * ce qui aggravait le probleme). Pattern Capacitor : ecrire dans le stockage de
+ * l'app, puis passer au Share sheet (« Enregistrer dans Files », Drive, mail…).
+ * `Directory.Documents` peut etre refuse selon l'API/les permissions : on
+ * retombe sur `Directory.Data`, qui n'en demande aucune. Le fichier n'est pas
+ * efface apres le partage : supprimer pendant que l'app receptice le lit
+ * casserait l'export, et quelques ko par export ne sont pas un probleme.
+ */
+async function download(filename: string, mime: string, text: string): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    const { Filesystem, Directory } = await import('@capacitor/filesystem')
+    const { Share } = await import('@capacitor/share')
+    let uri: string
+    try {
+      uri = (await Filesystem.writeFile({ path: filename, data: text, directory: Directory.Documents })).uri
+    } catch {
+      uri = (await Filesystem.writeFile({ path: filename, data: text, directory: Directory.Data })).uri
+    }
+    // Capacitor convertit le chemin en content:// via le FileProvider declare
+    // dans le manifest — c'est ce qui rend le fichier partageable sans permission.
+    await Share.share({ title: 'Ardoise — export', url: uri, dialogTitle: 'Enregistrer l’export' })
+    return
+  }
   const blob = new Blob([text], { type: mime })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -204,13 +234,13 @@ export async function exportGroupJson(groupId: string): Promise<void> {
   const groupName = state.groups[groupId]?.name ?? 'groupe'
   const sync = await db.syncState.get(groupId)
   const shared = sync ? [{ groupId, shareCode: sync.shareCode }] : []
-  download(`ardoise-${slug(groupName)}-${today()}.json`, 'application/json', buildJsonExport(groupName, ops, shared))
+  await download(`ardoise-${slug(groupName)}-${today()}.json`, 'application/json', buildJsonExport(groupName, ops, shared))
 }
 
 export async function exportAllJson(): Promise<void> {
   const ops = await db.operations.toArray()
   const shared = (await db.syncState.toArray()).map((s) => ({ groupId: s.groupId, shareCode: s.shareCode }))
-  download(`ardoise-tout-${today()}.json`, 'application/json', buildJsonExport('tout', ops, shared))
+  await download(`ardoise-tout-${today()}.json`, 'application/json', buildJsonExport('tout', ops, shared))
 }
 
 export async function exportGroupCsv(groupId: string): Promise<void> {
@@ -219,5 +249,5 @@ export async function exportGroupCsv(groupId: string): Promise<void> {
   const groupName = state.groups[groupId]?.name ?? 'groupe'
   const csv = buildCsvExport(activeMembers(state, groupId), activeExpenses(state, groupId))
   // BOM so Excel detects UTF-8 accents.
-  download(`ardoise-${slug(groupName)}-${today()}.csv`, 'text/csv;charset=utf-8', '﻿' + csv)
+  await download(`ardoise-${slug(groupName)}-${today()}.csv`, 'text/csv;charset=utf-8', '﻿' + csv)
 }
