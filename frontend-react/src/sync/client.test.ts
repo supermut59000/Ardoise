@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
-import { getGroupTokenFromPath, getStats, openEventStream, SyncError } from './client'
+import { getGroupTokenFromPath, getStats, openEventStream, RateLimitedError, resetRateCooldown, syncOps, SyncError } from './client'
 import { clearAllGroupTokens, setGroupToken } from '@/lib/groupToken'
 
 vi.mock('@/lib/groupToken', () => {
@@ -33,6 +33,7 @@ function sseResponse(chunks: string[], status = 200): Response {
 afterEach(() => {
   vi.restoreAllMocks()
   clearAllGroupTokens()
+  resetRateCooldown()
 })
 
 describe('getGroupTokenFromPath', () => {
@@ -175,5 +176,85 @@ describe('native bridge (CapacitorHttp)', () => {
     nativeMock.isNative = true
     nativeMock.response = { data: { detail: 'x' }, status: 401, headers: {}, url: '' }
     await expect(getStats()).rejects.toMatchObject({ status: 401 })
+  })
+})
+
+describe('budgets par client (429 + Retry-After)', () => {
+  beforeEach(() => {
+    // Le bridge natif reste mocke par le describe precedent : sans ce reset,
+    // ces tests passeraient par la reponse 429 du test precedent.
+    nativeMock.isNative = false
+    nativeMock.calls.length = 0
+    nativeMock.response = { data: null, status: 200, headers: {}, url: '' }
+  })
+
+  it('throws RateLimitedError and refuses to call the server again in the window', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ detail: 'Trop de requetes (write), reessaie dans 20 s' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '20' },
+      }),
+    )
+    globalThis.fetch = fetchMock as typeof fetch
+
+    const err = await syncOps('g1', [], 0).then(() => null).catch((e) => e)
+    expect(err).toBeInstanceOf(RateLimitedError)
+    expect(err.status).toBe(429)
+    expect(err.retryAfterMs).toBe(20_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Same window, another endpoint: the client must not even try.
+    const second = await syncOps('g2', [], 0).then(() => null).catch((e) => e)
+    expect(second).toBeInstanceOf(RateLimitedError)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads the Android lowercase retry-after through the native bridge', async () => {
+    nativeMock.isNative = true
+    nativeMock.calls.length = 0
+    nativeMock.response = {
+      data: { detail: 'Trop de requetes' },
+      status: 429,
+      headers: { 'retry-after': '7' },
+      url: '',
+    }
+    const err = await syncOps('g1', [], 0).then(() => null).catch((e) => e)
+    expect(err).toBeInstanceOf(RateLimitedError)
+    expect(err.retryAfterMs).toBe(7_000)
+    expect(nativeMock.calls).toHaveLength(1)
+  })
+
+  it('a 429 without Retry-After still means "wait", with a bounded default', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('{}', { status: 429 })) as typeof fetch
+    const err = await syncOps('g1', [], 0).then(() => null).catch((e) => e)
+    expect(err).toBeInstanceOf(RateLimitedError)
+    expect(err.retryAfterMs).toBe(30_000)
+  })
+
+  it('a throttled wake stream puts the JSON endpoints in the same cooldown', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 429, headers: { 'Retry-After': '12' } }))
+    globalThis.fetch = fetchMock as typeof fetch
+    const err = await openEventStream('g1', () => {}, new AbortController().signal)
+      .then(() => null)
+      .catch((e) => e)
+    expect(err).toBeInstanceOf(RateLimitedError)
+    expect(err.retryAfterMs).toBe(12_000)
+    const second = await syncOps('g2', [], 0).then(() => null).catch((e) => e)
+    expect(second).toBeInstanceOf(RateLimitedError)
+    // One stream attempt only: no reconnect loop burning the budget.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('a green response leaves no cooldown behind', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ accepted: 0, ops: [], cursor: 4, serverGeneration: 'g' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as typeof fetch
+    for (let i = 0; i < 5; i++) {
+      const r = await syncOps('g1', [], 0)
+      expect(r.cursor).toBe(4)
+    }
   })
 })

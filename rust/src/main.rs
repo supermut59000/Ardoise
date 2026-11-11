@@ -4,6 +4,7 @@
 
 mod db;
 mod pushmod;
+mod rate;
 mod wire;
 
 use axum::extract::{Path, Query, State};
@@ -72,11 +73,19 @@ pub struct Config {
     pub data_file: String,
     pub static_dir: String,
     pub version: String,
-    // Quota limits
+    // Quota limits. All of them are PER CLIENT (proxy-observed IP) since
+    // 2026-11-11 and are enforced in `rate_scope` + the handlers: the public
+    // APP_KEY shipped in the APK identifies nobody, so a budget per caller is
+    // the only control that exists. See rate.rs.
     pub max_groups_per_key: u64,
     pub max_ops_per_group: u64,
     pub max_writes_per_min: u64,
     pub max_sse_per_key: u64,
+    /// Share-code lookups per client per minute: 8-char codes are the only
+    /// secret a group has, so guessing them must not be free.
+    pub max_resolves_per_min: u64,
+    /// Escape hatch for load tests and LAN-only instances (`RATE_LIMIT=0`).
+    pub rate_limit_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -85,6 +94,8 @@ struct AppState {
     cfg: Arc<Config>,
     push_cfg: Arc<PushConfig>,
     events: EventBus,
+    /// Per-client token buckets (writes, registrations, code lookups).
+    limiter: Arc<rate::Limiter>,
 }
 
 fn env(name: &str, default: &str) -> String {
@@ -107,6 +118,8 @@ fn load_config() -> Config {
         max_ops_per_group: env("MAX_OPS_PER_GROUP", "500000").parse().unwrap_or(500_000),
         max_writes_per_min: env("MAX_WRITES_PER_MIN", "60").parse().unwrap_or(60),
         max_sse_per_key: env("MAX_SSE_PER_KEY", "20").parse().unwrap_or(20),
+        max_resolves_per_min: env("MAX_RESOLVES_PER_MIN", "30").parse().unwrap_or(30),
+        rate_limit_enabled: env("RATE_LIMIT", "1") != "0",
     }
 }
 
@@ -121,6 +134,35 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 fn detail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "detail": msg.into() }))).into_response()
+}
+
+/// 429 with the `Retry-After` the server actually needs, so a client backs off
+/// by the real number instead of guessing (and hammering again).
+fn too_many_requests(retry_after: u64, scope: &str) -> Response {
+    let mut resp = detail(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!("Trop de requetes ({scope}), reessaie dans {retry_after} s"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert("retry-after", v);
+    }
+    resp
+}
+
+/// Which budget a request spends, from its route shape. `None` = free:
+/// reads (pull/stats/auth-check) are bounded by the group token, and one-shot
+/// probes must stay usable for monitoring.
+fn rate_scope(cfg: &Config, path: &str, method: &Method) -> Option<(&'static str, rate::Budget)> {
+    if path.ends_with("/register") {
+        return Some(("register", rate::Budget::per_hour(cfg.max_groups_per_key)));
+    }
+    if path.contains("/resolve/") {
+        return Some(("resolve", rate::Budget::per_min(cfg.max_resolves_per_min)));
+    }
+    if method == Method::POST && (path.ends_with("/ops") || path.ends_with("/sync") || path.ends_with("/subscribe") || path.ends_with("/unsubscribe")) {
+        return Some(("write", rate::Budget::per_min(cfg.max_writes_per_min)));
+    }
+    None
 }
 
 // --- handlers: system ---
@@ -168,10 +210,10 @@ async fn check_group_token(st: &AppState, g: &db::Group, headers: &axum::http::H
     if st.cfg.api_key.is_empty() {
         return Ok(());
     }
-    let Some(token) = headers.get("x-group-token").and_then(|v| v.to_str().ok()).map(|s| s.to_string()) else {
+    let Some(token) = headers.get("x-group-token").and_then(|v| v.to_str().ok()) else {
         return Err(detail(StatusCode::FORBIDDEN, "Jeton de groupe requis"));
     };
-    if token != g.group_token {
+    if token.as_bytes() != g.group_token.as_bytes() || !ct_eq(token, &g.group_token) {
         return Err(detail(StatusCode::FORBIDDEN, "Jeton de groupe invalide"));
     }
     // MAU heartbeat: one PK probe on a reader once the group is counted for
@@ -812,6 +854,7 @@ async fn main() {
             vapid_subject: cfg.vapid_subject.clone(),
         }),
         events: EventBus::default(),
+        limiter: Arc::new(rate::Limiter::new()),
     };
 
     let app = build_app(state);
@@ -893,6 +936,16 @@ fn build_app(state: AppState) -> Router {
             |State(st), req: axum::extract::Request, next: axum::middleware::Next| async move {
                 let headers = req.headers().clone();
                 require_api_key(&st, &headers).await?;
+                if st.cfg.rate_limit_enabled {
+                    if let Some((scope, budget)) = rate_scope(&st.cfg, req.uri().path(), req.method()) {
+                        let client = rate::client_key(&headers);
+                        if let rate::Decision::Blocked { retry_after } =
+                            st.limiter.check(scope, &client, budget)
+                        {
+                            return Err(too_many_requests(retry_after, scope));
+                        }
+                    }
+                }
                 Ok::<_, Response>(next.run(req).await)
             },
         ));
@@ -953,6 +1006,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: String::new(),
                 app_key: String::new(),
+                max_resolves_per_min: 30,
+                rate_limit_enabled: false,
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -970,6 +1025,7 @@ mod tests {
                 vapid_subject: "mailto:t@example.com".into(),
             }),
             events: EventBus::default(),
+            limiter: Arc::new(rate::Limiter::new()),
         }
     }
 
@@ -1139,6 +1195,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: "test_server_key".into(),
                 app_key: String::new(),
+                max_resolves_per_min: 30,
+                rate_limit_enabled: false,
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -1156,6 +1214,7 @@ mod tests {
                 vapid_subject: "mailto:t@example.com".into(),
             }),
             events: EventBus::default(),
+            limiter: Arc::new(rate::Limiter::new()),
         }
     }
 
@@ -1175,6 +1234,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: "test_server_key".into(),
                 app_key: "test_app_key".into(),
+                max_resolves_per_min: 30,
+                rate_limit_enabled: false,
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -1192,6 +1253,7 @@ mod tests {
                 vapid_subject: "mailto:t@example.com".into(),
             }),
             events: EventBus::default(),
+            limiter: Arc::new(rate::Limiter::new()),
         })
     }
 
@@ -1620,6 +1682,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: String::new(), // empty = dev mode
                 app_key: String::new(), // dev state: no app key
+                max_resolves_per_min: 30,
+                rate_limit_enabled: false,
                 vapid_private_key: String::new(),
                 vapid_subject: "mailto:t@example.com".into(),
                 cors_origins: vec![],
@@ -1637,6 +1701,7 @@ mod tests {
                 vapid_subject: "mailto:t@example.com".into(),
             }),
             events: EventBus::default(),
+            limiter: Arc::new(rate::Limiter::new()),
         };
         let app = build_app(state);
         
@@ -1649,5 +1714,168 @@ mod tests {
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "register should work in dev mode");
+    }
+
+    // --- Budgets par client (2026-11-11) : la APP_KEY est publique, donc le
+    // seul controle d'abus possible est une cadence par client. ---
+
+    /// Etat avec limiteur ACTIVE et petits budgets : un test de throttle coute
+    /// quelques requetes, pas une charge.
+    fn test_state_limited(
+        tag: &str,
+        writes_per_min: u64,
+        resolves_per_min: u64,
+        registers_per_hour: u64,
+    ) -> AppState {
+        let mut st = test_state(tag);
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.max_writes_per_min = writes_per_min;
+        cfg.max_resolves_per_min = resolves_per_min;
+        cfg.max_groups_per_key = registers_per_hour;
+        cfg.rate_limit_enabled = true;
+        st.limiter = Arc::new(rate::Limiter::new());
+        st
+    }
+
+    fn sync_req_from(group: &str, op_id: &str, xff: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/groups/{group}/sync"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", xff)
+            .body(Body::from(serde_json::to_string(&json!({ "ops": [op_json(op_id)], "since": 0 })).unwrap()))
+            .unwrap()
+    }
+
+    fn register_from(gid: &str, xff: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/groups/register")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", xff)
+            .body(Body::from(serde_json::to_string(&json!({ "groupId": gid })).unwrap()))
+            .unwrap()
+    }
+
+    fn get_req(uri: &str, xff: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header("x-forwarded-for", xff)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn write_budget_blocks_the_burst_and_answers_with_retry_after() {
+        let app = build_app(test_state_limited("rl-write", 2, 30, 100));
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        let mut seen = Vec::new();
+        let mut retry_after: Option<String> = None;
+        for i in 0..4 {
+            let res = app.clone().oneshot(sync_req_from("g1", &format!("o{i}"), "9.9.9.9")).await.unwrap();
+            seen.push(res.status());
+            if res.status() == StatusCode::TOO_MANY_REQUESTS && retry_after.is_none() {
+                retry_after = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS],
+            "le budget d'ecriture n'est pas applique comme prevu"
+        );
+        let secs: u64 = retry_after.expect("un 429 doit porter Retry-After").parse().unwrap();
+        assert!((1..=60).contains(&secs), "Retry-After = {secs}");
+    }
+
+    /// `RATE_LIMIT=0` : le comportement d'avant, garde pour les instances LAN et
+    /// les tests de charge (rust/loadtest.py). Le test discrimination avant/apres.
+    #[tokio::test]
+    async fn limiter_off_lets_the_same_burst_through() {
+        let app = build_app(test_state("rl-off")); // rate_limit_enabled: false
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        for i in 0..4 {
+            let res = app.clone().oneshot(sync_req_from("g1", &format!("o{i}"), "9.9.9.9")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "requete {i} bloquee alors que le limiteur est eteint");
+        }
+    }
+
+    #[tokio::test]
+    async fn budgets_are_per_client_not_shared_across_the_whole_server() {
+        let app = build_app(test_state_limited("rl-ip", 1, 30, 100));
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        assert_eq!(app.clone().oneshot(sync_req_from("g1", "a1", "1.1.1.1")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.clone().oneshot(sync_req_from("g1", "a2", "2.2.2.2")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            app.clone().oneshot(sync_req_from("g1", "a3", "1.1.1.1")).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "1.1.1.1 a depense son budget, pas celui de 2.2.2.2"
+        );
+    }
+
+    /// Un appelant qui invente des entrees X-Forwarded-For ne doit pas pouvoir
+    /// choisir le bucket ou il est compte : la DERNIERE entree est celle que
+    /// Caddy a ajoutee, donc la seule fiable.
+    #[tokio::test]
+    async fn forged_forwarded_entries_do_not_buy_a_fresh_budget() {
+        let app = build_app(test_state_limited("rl-xff", 1, 30, 100));
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        assert_eq!(
+            app.clone().oneshot(sync_req_from("g1", "b1", "1.2.3.4, 5.6.7.8")).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(sync_req_from("g1", "b2", "9.9.9.9, 8.8.8.8, 5.6.7.8")).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "les entrees Forgees ont donne un nouveau budget"
+        );
+    }
+
+    /// Les codes de partage a 8 caracteres sont le seul secret d'un groupe :
+    /// les deviner ne doit pas etre gratuit.
+    #[tokio::test]
+    async fn share_code_lookups_are_throttled_per_client() {
+        let app = build_app(test_state_limited("rl-resolve", 60, 2, 100));
+        for i in 0..2 {
+            let res = app.clone().oneshot(get_req(&format!("/api/v1/groups/resolve/NOPE{i}"), "4.4.4.4")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "lookup {i} doit repondre normalement");
+        }
+        let res = app.clone().oneshot(get_req("/api/v1/groups/resolve/NOPE2", "4.4.4.4")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().contains_key("retry-after"));
+        // Un autre client n'est pas penalise.
+        assert_eq!(
+            app.clone().oneshot(get_req("/api/v1/groups/resolve/NOPE3", "4.4.4.5")).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn group_registrations_are_throttled_per_client_and_generous_by_default() {
+        let strict = build_app(test_state_limited("rl-reg-strict", 60, 30, 2));
+        assert_eq!(strict.clone().oneshot(register_from("x1", "6.6.6.6")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(strict.clone().oneshot(register_from("x2", "6.6.6.6")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            strict.clone().oneshot(register_from("x3", "6.6.6.6")).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Un device legitime qui cree 12 groupes d'affile n'est nulle part pres
+        // du reglage par defaut (100/h).
+        let normal = build_app(test_state_limited("rl-reg-normal", 60, 30, 100));
+        for i in 0..12 {
+            assert_eq!(register(&normal, &format!("n{i}")).await, StatusCode::OK, "device legitime bloque a {i}");
+        }
+    }
+
+    /// Les lectures ne sont pas compteles : un client qui poll toutes les 20 s
+    /// (ou qui rattrape un long hors-ligne) doit continuer a fonctionner.
+    #[tokio::test]
+    async fn reads_are_not_throttled_by_the_write_budget() {
+        let app = build_app(test_state_limited("rl-reads", 2, 30, 100));
+        assert_eq!(register(&app, "g1").await, StatusCode::OK);
+        for i in 0..10 {
+            let res = app.clone().oneshot(get_req("/api/v1/groups/g1/ops?since=0", "7.7.7.7")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "pull {i} throttle par le budget d'ecriture");
+        }
     }
 }

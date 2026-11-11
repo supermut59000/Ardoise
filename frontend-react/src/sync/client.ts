@@ -38,6 +38,59 @@ export class SyncError extends Error {
   }
 }
 
+/** 429 from the server's per-client budgets (see rust/src/rate.rs). Carries the
+ *  server's own waiting time so the UI can say something true. */
+export class RateLimitedError extends SyncError {
+  retryAfterMs: number
+  constructor(message: string, retryAfterMs: number) {
+    super(message, 429)
+    this.name = 'RateLimitedError'
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+/** The throttle only works if the client stops trying: hammering during the
+ *  window spends the budget again and turns a soft limit into a stuck app.
+ *  One module-wide cooldown — every group, both streams, both transports —
+ *  backed by the server's own Retry-After (never more than 2 min). */
+let cooldownUntilMs = 0
+
+function retryAfterMillis(headers: Headers | Record<string, string> | undefined): number {
+  let raw: string | undefined
+  if (headers instanceof Headers) {
+    raw = headers.get('retry-after') ?? undefined
+  } else if (headers) {
+    // CapacitorHttp hands back a plain object whose key casing depends on the
+    // native stack (Android lowercases, iOS keeps the wire casing).
+    const wanted = 'retry-after'
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === wanted) {
+        raw = v
+        break
+      }
+    }
+  }
+  const secs = Number(raw)
+  if (!Number.isFinite(secs) || secs <= 0) return 30_000 // a 429 without Retry-After still means "wait"
+  return Math.min(Math.round(secs * 1000), 120_000)
+}
+
+function beginCooldown(headers: Headers | Record<string, string> | undefined): never {
+  const retryAfterMs = retryAfterMillis(headers)
+  cooldownUntilMs = Math.max(cooldownUntilMs, Date.now() + retryAfterMs)
+  throw new RateLimitedError('Trop de requetes vers le serveur', retryAfterMs)
+}
+
+function assertNotCoolingDown(): void {
+  const wait = cooldownUntilMs - Date.now()
+  if (wait > 0) throw new RateLimitedError('Trop de requetes vers le serveur', wait)
+}
+
+/** Test seam: forget the backoff window. */
+export function resetRateCooldown(): void {
+  cooldownUntilMs = 0
+}
+
 /** A request that never settles (half-open connection, wedged upstream) would
  *  otherwise hold the sync engine's in-flight lock forever. 15s is generous for
  *  a LAN/homelab round trip; the abort surfaces as a transient SyncError. */
@@ -49,6 +102,7 @@ function requestTimeout(): AbortSignal | undefined {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  assertNotCoolingDown()
   const key = apiKeyToSend()
   const groupToken = getGroupTokenFromPath(path)
   const url = `${API_BASE}${path}`
@@ -59,6 +113,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   let status: number
   let data: unknown
+  let responseHeaders: Headers | Record<string, string> | undefined
   if (Capacitor.isNativePlatform()) {
     // Native HTTP bridge: bypasses the WebView's CORS and mixed-content
     // blocks (playbook ~/Work/guide-app-android/ §5.7, pattern VroomVroom).
@@ -74,6 +129,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       })
       status = res.status
       data = res.data
+      responseHeaders = res.headers
     } catch (e) {
       // Network unreachable / offline / timed out: transient, not a rejection.
       throw new SyncError(e instanceof Error ? e.message : 'network error')
@@ -91,8 +147,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       throw new SyncError(e instanceof Error ? e.message : 'network error')
     }
     status = res.status
+    responseHeaders = res.headers
     if (res.ok) data = await res.json()
   }
+  if (status === 429) beginCooldown(responseHeaders)
   if (status === 401) {
     // Missing/wrong shared password. Callers decide whether to prompt.
     throw new SyncError('Mot de passe du serveur requis', 401)
@@ -241,6 +299,7 @@ async function openSse(url: string, signal: AbortSignal): Promise<Response> {
   } catch (e) {
     throw new SyncError(e instanceof Error ? e.message : 'network error')
   }
+  if (res.status === 429) beginCooldown(res.headers)
   if (!res.ok || !res.body) throw new SyncError(`HTTP ${res.status}`, res.status)
   return res
 }
