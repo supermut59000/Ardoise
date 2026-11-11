@@ -1,0 +1,51 @@
+# CI Ardoise — le meme gate que scripts/verify.sh, sur chaque push.
+#
+# Exige un runner Forgejo enregistre (Administration → Actions → runners).
+# Sans runner, `scripts/verify.sh` reste le gate local : il tourne les memes
+# commandes, dans le meme ordre.
+#
+# Le build mobile n'est PAS ici : il demande le keystore de release
+# (android/key.properties, hors git) et il n'est fait qu'au moment de publier,
+# par scripts/release-mobile.sh. La CI verifie le code, pas l'artefact signe.
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: tests
+        run: cargo test --release
+        working-directory: rust
+      - name: build sans warning
+        run: |
+          cargo build --release 2>&1 | tee /tmp/build.log
+          if grep -q "^warning" /tmp/build.log; then grep "^warning" /tmp/build.log; exit 1; fi
+        working-directory: rust
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install
+        run: npm install --no-audit --no-fund
+        working-directory: frontend-react
+      - name: vitest
+        run: npm run test
+        working-directory: frontend-react
+      - name: typecheck
+        run: npx tsc -b
+        working-directory: frontend-react
+      - name: build web
+        run: npm run build
+        working-directory: frontend-react
