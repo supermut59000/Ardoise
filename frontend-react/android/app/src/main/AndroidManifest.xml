@@ -20,6 +20,20 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!-- Android App Links : un lien https://ardoise.ouiouibaguette.fr/join/<CODE>
+                 (celui du QR d'invitation) ouvre l'app installee au lieu du navigateur.
+                 autoVerify="true" -> Android verifie /.well-known/assetlinks.json sur le
+                 domaine ; sans ce fichier (et la bonne empreinte), le lien retombe sur le
+                 navigateur. La verification passe par l'OS, sans cle API.
+                 Le lien ne porte QUE le code : le mot de passe de l'instance et le jeton de
+                 groupe restent hors de l'URL (journal Caddy, historique, forward). -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="ardoise.ouiouibaguette.fr" android:pathPrefix="/join" />
+            </intent-filter>
         </activity>
 
         <provider

@@ -86,6 +86,13 @@ pub struct Config {
     pub max_resolves_per_min: u64,
     /// Escape hatch for load tests and LAN-only instances (`RATE_LIMIT=0`).
     pub rate_limit_enabled: bool,
+    /// Android App Links (`/.well-known/assetlinks.json`). Empreintes SEPAREES PAR
+    /// DES VIRGULES, avec ou sans deux-points. Vide = fichier non servi (une prod
+    /// mal configuree ne publie pas d'affirmation fausse).
+    /// Apres activation de Play App Signing, mettre l'empreinte de la CLE
+    /// D'APPLICATION publiee par Google, pas seulement celle de l'upload key.
+    pub asset_links_fingerprints: String,
+    pub android_package: String,
 }
 
 #[derive(Clone)]
@@ -124,6 +131,8 @@ fn load_config() -> Config {
         max_sse_per_key: env("MAX_SSE_PER_KEY", "20").parse().unwrap_or(20),
         max_resolves_per_min: env("MAX_RESOLVES_PER_MIN", "30").parse().unwrap_or(30),
         rate_limit_enabled: env("RATE_LIMIT", "1") != "0",
+        asset_links_fingerprints: env("ASSET_LINK_FINGERPRINTS", ""),
+        android_package: env("ANDROID_PACKAGE", "fr.ouiouibaguette.ardoise"),
     }
 }
 
@@ -1051,6 +1060,9 @@ fn build_app(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        // Le fichier de verification est recupere par l'OS Android, pas par
+        // l'app : il doit repondre sans cle API.
+        .route("/.well-known/assetlinks.json", get(asset_links))
         .nest("/api/v1", api)
         // SPA fallback: everything else is the built frontend (dist/); a path
         // that is not a file returns index.html so the client-side router can
@@ -1112,6 +1124,45 @@ async fn purge_mode(args: &[String]) {
     println!("{} groupe(s) purge(s), {} ops supprimees, {} abonnements supprimes", stale.len(), ops, subs);
 }
 
+/// `/.well-known/assetlinks.json` — verification des Android App Links : c'est ce
+/// fichier qui laisse un lien https://ardoise…/join/CODE (le QR) ouvrir l'app
+/// installee au lieu du navigateur.
+///
+/// Les empreintes viennent de l'environnement : avec Play App Signing, la cle qui
+/// signe l'APK installe n'est PAS la cle d'upload, donc il faut declarer celle que
+/// Google affiche dans la Console (les deux peuvent coexister dans la liste).
+async fn asset_links(State(st): State<AppState>) -> Response {
+    let fps: Vec<String> = st
+        .cfg
+        .asset_links_fingerprints
+        .split(',')
+        .map(|f| f.trim().to_uppercase().replace(':', ""))
+        .filter(|f| f.len() == 64 && f.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|f| f.as_bytes().chunks(2).map(|b| std::str::from_utf8(b).unwrap_or("")).collect::<Vec<_>>().join(":"))
+        .collect();
+    if fps.is_empty() {
+        // Pas configure : 404, et surtout pas un fichier vide dont l'echec de
+        // verification serait silencieux cote Android.
+        return detail(StatusCode::NOT_FOUND, "assetlinks non configure");
+    }
+    let body = json!([{
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {
+            "namespace": "android_app",
+            "package_name": st.cfg.android_package,
+            "sha256_fingerprints": fps,
+        },
+    }]);
+    (
+        [
+            (header::CONTENT_TYPE, "application/assetlinks+json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,6 +1198,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: String::new(),
                 app_key: String::new(),
+                asset_links_fingerprints: String::new(),
+                android_package: "fr.ouiouibaguette.ardoise".into(),
                 max_resolves_per_min: 30,
                 rate_limit_enabled: false,
                 vapid_private_key: String::new(),
@@ -1338,6 +1391,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: "test_server_key".into(),
                 app_key: String::new(),
+                asset_links_fingerprints: String::new(),
+                android_package: "fr.ouiouibaguette.ardoise".into(),
                 max_resolves_per_min: 30,
                 rate_limit_enabled: false,
                 vapid_private_key: String::new(),
@@ -1379,6 +1434,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: "test_server_key".into(),
                 app_key: "test_app_key".into(),
+                asset_links_fingerprints: String::new(),
+                android_package: "fr.ouiouibaguette.ardoise".into(),
                 max_resolves_per_min: 30,
                 rate_limit_enabled: false,
                 vapid_private_key: String::new(),
@@ -1829,6 +1886,8 @@ mod tests {
             cfg: Arc::new(Config {
                 api_key: String::new(), // empty = dev mode
                 app_key: String::new(), // dev state: no app key
+                asset_links_fingerprints: String::new(),
+                android_package: "fr.ouiouibaguette.ardoise".into(),
                 max_resolves_per_min: 30,
                 rate_limit_enabled: false,
                 vapid_private_key: String::new(),
@@ -2117,5 +2176,37 @@ mod tests {
             let res = app.clone().oneshot(get_req("/api/v1/groups/g1/events", "6.6.6.6")).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK, "stream {i} refuse alors que le limiteur est eteint");
         }
+    }
+
+    /// Le fichier de verification des App Links doit etre public (c'est l'OS qui
+    /// le telecharge, sans cle API) et ne JAMAIS mentir : non configure = 404.
+    #[tokio::test]
+    async fn asset_links_is_public_and_only_when_configured() {
+        let app = build_app(test_state("assetlinks-off"));
+        let res = app.clone().oneshot(get_req("/.well-known/assetlinks.json", "8.8.8.8")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "sans empreinte configuree, rien a publier");
+
+        let mut st = test_state("assetlinks-on");
+        {
+            let cfg = Arc::make_mut(&mut st.cfg);
+            cfg.asset_links_fingerprints =
+                "f21867b6f205a1e0cb03e7a7f9140fac6c1b304a226fe16e1c74b5c4bc308347, pas-hexadecimal".into();
+        }
+        let app = build_app(st);
+        let res = app.clone().oneshot(get_req("/.well-known/assetlinks.json", "8.8.8.8")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "la verification est faite sans cle API");
+        assert_eq!(
+            res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/assetlinks+json; charset=utf-8")
+        );
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(v[0]["relation"][0], "delegate_permission/common.handle_all_urls");
+        assert_eq!(v[0]["target"]["namespace"], "android_app");
+        assert_eq!(v[0]["target"]["package_name"], "fr.ouiouibaguette.ardoise");
+        let prints = v[0]["target"]["sha256_fingerprints"].as_array().expect("tableau d'empreintes");
+        assert_eq!(prints.len(), 1, "une entree invalide doit etre filtreee, pas publiee");
+        let fp = prints[0].as_str().unwrap();
+        assert!(fp.starts_with("F2:18:67:B6"), "empreinte normalee en paires majuscules : {fp}");
+        assert_eq!(fp.chars().count(), 95, "64 hex -> 32 paires + 31 deux-points");
     }
 }

@@ -39,6 +39,9 @@ function App() {
       <ErrorBoundary>
         <Routes>
           <Route path="/" element={<Groups />} />
+          {/* Lien d'invitation (App Link Android + web) : la page des groupes, dont
+              le hook useAutomaticInvite lit /join/<CODE> puis le consomme. */}
+          <Route path="/join/:code" element={<Groups />} />
           <Route path="/g/:groupId" element={<GroupDetail />} />
           <Route path="/g/:groupId/add" element={<ExpenseForm />} />
           <Route path="/g/:groupId/e/:expenseId" element={<ExpenseForm />} />

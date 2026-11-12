@@ -33,6 +33,16 @@ Environment=DATA_FILE=/home/mathis/ardoise-data/ardoise.db
 # Push (VAPID): empty key = push disabled, endpoints answer 503, sync works.
 Environment=VAPID_PRIVATE_KEY=<VAPID_PRIVATE_KEY>
 Environment=VAPID_SUBJECT=<mailto:you@example.com>
+# App Links (le QR d'invitation ouvre l'app installee au lieu du navigateur).
+# Android verifie /.well-known/assetlinks.json sur le domaine : sans cette variable,
+# le serveur repond 404 et les liens retombent sur le navigateur (l'app marche quand
+# meme, mais le QR ouvre la version web).
+#   Empreinte de la cle d'upload (fichiers > clefs publics > SHA-256 du .jks) :
+#   F2:18:67:B6:F2:05:A1:E0:CB:03:E7:A7:F9:14:0F:AC:6C:1B:30:4A:22:6F:E1:6E:1C:74:B5:C4:BC:30:83:47
+#   APRES activation de Play App Signing, ajouter par-dessus l'empreinte de la CLE
+#   D'APPLICATION que Google publie (Console > Tests et versions > Integrite de
+#   l'application) — c'est elle qui signe l'APK installe, pas la cle d'upload.
+Environment=ASSET_LINK_FINGERPRINTS=<EMPREINTE_UPLOAD>[,<EMPREINTE_PLAY_APP_SIGNING>]
 ExecStart=/home/mathis/Ardoise/rust/target/release/ardoise
 Restart=always
 RestartSec=2

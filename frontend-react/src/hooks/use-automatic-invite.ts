@@ -1,18 +1,21 @@
 import { useEffect, useRef } from 'react'
-import { parseAutomaticInvite } from '@/lib/invite'
-import { setApiKey } from '@/lib/auth'
+import { Capacitor } from '@capacitor/core'
+import { parseInviteUrl } from '@/lib/invite'
 
 /**
- * Auto-join from an invite carried by the URL, and erase the credentials from
- * the address bar. Two shapes:
- *  - QR invites put the join code AND the shared server password in the URL
- *    fragment (#join=...&key=...), which browsers never send to Caddy/nginx;
- *  - legacy plain links use ?join=CODE.
+ * Rejoint automatiquement le groupe porté par le lien d'invitation.
  *
- * Runs on mount AND on `hashchange`: a same-tab navigation to /#join=... (no
- * page reload, e.g. tapping a link while the app is already open) used to leave
- * the password in the address bar and never join. The fragment is consumed at
- * most once per session.
+ * Trois origines, dans l'ordre où elles arrivent :
+ *  1. le WEB : `https://ardoise…/join/CODE#token=…` — le navigateur (ou le
+ *     scanner QR) ouvre l'URL, l'app la lit au montage, puis la réécrit pour que
+ *     le code ne reste ni dans la barre d'adresse ni dans l'historique ;
+ *  2. le WEB, anciens liens déjà partagés : `#join=CODE&token=…` ou `?join=CODE` ;
+ *  3. le NATIF : l'App Link ouvre l'app, et c'est `App.getLaunchUrl()` qui donne
+ *     l'URL d'intention — la WebView démarre toujours sur les assets embarqués
+ *     (`https://localhost`), donc ce lien ne passe jamais par le DOM.
+ *
+ * Le mot de passe de l'instance n'est jamais dans le lien : il doit déjà être
+ * configuré sur l'appareil qui rejoint (un QR = un seul groupe).
  */
 export function useAutomaticInvite(join: (code: string) => void): void {
   const joinRef = useRef(join)
@@ -20,19 +23,39 @@ export function useAutomaticInvite(join: (code: string) => void): void {
   const autoJoined = useRef(false)
 
   useEffect(() => {
-    const consume = () => {
-      const automatic = parseAutomaticInvite(window.location.hash)
-      const code = automatic?.joinCode ?? new URLSearchParams(window.location.search).get('join')
-      if (!code || autoJoined.current) return
+    if (typeof window === 'undefined') return
+
+    const consume = (href: string) => {
+      const invite = parseInviteUrl(href)
+      if (!invite?.joinCode || autoJoined.current) return
       autoJoined.current = true
-      if (automatic?.apiKey) setApiKey(automatic.apiKey)
-      // Drop the credentials (fragment and/or query) before contacting the
-      // server, so they never linger in the address bar or in history.
-      window.history.replaceState(null, '', window.location.pathname)
-      joinRef.current(code)
+      // Credentials consommés : on garde le chemin de l'app (jamais /join/…) et on
+      // jette query + fragment avant de parler au serveur.
+      window.history.replaceState(null, '', window.location.pathname.replace(/^\/join\/.*/, '/') || '/')
+      joinRef.current(invite.joinCode)
     }
-    consume()
-    window.addEventListener('hashchange', consume)
-    return () => window.removeEventListener('hashchange', consume)
+
+    const onNavigate = () => consume(window.location.href)
+    consume(window.location.href)
+    // Navigation vers un lien dans le même onglet (pas de rechargement) : sans
+    // ces écouteurs, le lien était avalé et personne ne rejoignait le groupe.
+    window.addEventListener('hashchange', onNavigate)
+    window.addEventListener('popstate', onNavigate)
+
+    if (Capacitor.isNativePlatform()) {
+      void import('@capacitor/app')
+        .then(({ App }) => App.getLaunchUrl())
+        .then((info) => {
+          if (info?.url) consume(info.url)
+        })
+        .catch(() => {
+          /* pas de lien de lancement : saisie du code à la main */
+        })
+    }
+
+    return () => {
+      window.removeEventListener('hashchange', onNavigate)
+      window.removeEventListener('popstate', onNavigate)
+    }
   }, [])
 }
