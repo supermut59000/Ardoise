@@ -105,23 +105,94 @@ git checkout <commit> && sh scripts/deploy.sh
 La base SQLite n'est pas migrée de façon destructive : `capacity_tiers` est additive
 (`CREATE TABLE IF NOT EXISTS` + seed si vide), donc un retour en arrière est sans perte.
 
-## 7. Ce qui est déclenché juste après (chantiers validés le 11/11)
+## 8. Deuxième déploiement — durcissement pré‑store (`49ae1a2`, poussé le 2026‑11‑11)
 
-Dans l'ordre prévu, chacun avec son test de régression discrimination avant/après :
+Ce que ce commit apporte côté serveur : budgets par client (rate limiting), plafonds de
+charge (5000 ops/requête, `MAX_OPS_PER_GROUP`, streams SSE par client), la page
+`/privacy.html` servie par le binaire, et la maintenance `ardoise purge`.
 
-1. **Rate limiting + quotas réels** (`MAX_GROUPS_PER_KEY`, `MAX_OPS_PER_GROUP`,
-   `MAX_WRITES_PER_MIN`, `MAX_SSE_PER_KEY` aujourd'hui déclarés et jamais utilisés) + throttle sur
-   `GET /groups/resolve/{share_code}` (8 caractères, alphabet 29) et rotation code/token.
-   Option rapide sans code : `rate_limit` dans le Caddyfile amont —
-   à décider code-vs-proxy, ou les deux (defense in depth).
-2. **Backup & tokens** : `android:allowBackup` + `dataExtractionRules`/`fullBackupContent`
-   (les `sk_g_…` et clés API ne doivent pas partir en sauvegarde cloud / transfert d'appareil),
-   `ct_eq` pour la comparaison de token de groupe (`main.rs:173`).
-3. **Pages légale + purge** : vraie page politique de confidentialité (Play + Apple 5.1.1 « dans
-   l'app »), page contact/support, purge serveur des groupes/ops supprimés ou inactifs (RGPD).
-4. **Bugs mobile + release** : BACK qui ferme les dialogues (targetSdk 36 → OnBackInvokedDispatcher,
-   `onBackPressed` déprécié), export JSON/CSV en natif (`lib/export.ts` : `Blob` + `<a download>`
-   non géré en WebView), tags git + bump `versionCode`, CI de build.
+```sh
+cd /home/mathis/Ardoise          # ou le chemin réel du repo sur la machine qui sert Ardoise
+git pull                                        # attendu : a19646a..49ae1a2
+sh scripts/deploy.sh                            # npm + vite build + cargo build + restart
+```
+
+### Vérifications
+
+```sh
+# 1. la page légale existe vraiment (pas le fallback SPA) : HTML, ~9 Ko, texte attendu
+curl -s -o /tmp/p.html -w '%{http_code} %{content_type} %{size_download}\n' \
+  https://Ardoise.ouiouibaguette.fr/privacy.html
+grep -o "politique de confidentialit" /tmp/p.html | head -1
+
+# 2. les endpoints classiques répondent toujours
+systemctl restart ardoise && sleep 2
+curl -s -H "X-API-Key: $APP_KEY" https://Ardoise.ouiouibaguette.fr/api/v1/system/stats | head -c 200
+journalctl -u ardoise -n 10 --no-pager
+
+# 3. le budget « resolve » est vivant (2 lookups = 404 normaux, attention : le 3e dans la
+#    même minute vient compter dans le bucket de CETTE IP ; ne pas insister)
+for i in 1 2; do curl -s -o /dev/null -w "%{http_code} " \
+  -H "X-API-Key: $APP_KEY" https://Ardoise.ouiouibaguette.fr/api/v1/groups/resolve/ZZZZZZZZ; done; echo
+```
+
+### Options nouvelles (toutes optionnelles, défauts sûrs)
+
+| Variable | Défaut | Sens (depuis ce commit, elle est RÉELLEMENT appliquée) |
+|---|---|---|
+| `RATE_LIMIT` | `1` | `0` = éteint (instances LAN, tests de charge) |
+| `MAX_WRITES_PER_MIN` | `60` | POST sync/ops/subscribe par client |
+| `MAX_RESOLVES_PER_MIN` | `30` | lookups de code de partage par client |
+| `MAX_GROUPS_PER_KEY` | `100` | créations de groupes **par client et par heure** |
+| `MAX_OPS_PER_GROUP` | `500000` | plafond de stockage d'un groupe (413 au‑delà) |
+| `MAX_SSE_PER_KEY` | `20` | streams de réveil simultanés par client |
+
+Note d'identité : sans `X-Forwarded-For` (accès direct, sans Caddy), tout le monde partage
+le bucket anonyme `anon`. Derrière Caddy, c'est la **dernière** entrée XFF qui compte — celle
+que Caddy a ajoutée, donc pas falsifiable par le client.
+
+### Planifier la purge
+
+```sh
+sudo cp deploy/ardoise-purge.service deploy/ardoise-purge.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start ardoise-purge.service          # DRY-RUN : liste, ne supprime rien
+sudo journalctl -u ardoise-purge.service --no-pager
+# si la liste est acceptable : éditer ExecStart pour ajouter --apply, puis
+sudo systemctl enable --now ardoise-purge.timer
+```
+
+La purge lit la base directement (pas de clé API dans le timer) — mais elle prend le verrou
+d'écriture SQLite : le timer est calé à 04:15 + délai aléatoire pour cette raison.
+
+## 9. Côté mobile : régénérer l'artefact
+
+L'AAB `dist/Ardoise-v1.0.0.aab` (10/11) ne contient PAS ces correctifs (BACK, export,
+backup désactivé, cooldown 429, lien Confidentialité). Sur le poste de dev, **arbre propre** :
+
+```sh
+cd ~/Work/Ardoise && scripts/verify.sh            # gate local
+scripts/release-mobile.sh 1.0.0                   # sans --allow-dirty pour une vraie release
+# -> dist/Ardoise-v1.0.0-1.aab (versionCode 1 encore libre : rien n'a été uploadé)
+```
+
+
+## 10. Chantiers ouverts ce jour‑là — tous fermés le 11/11
+
+Fermés dans cet ordre, chacun avec un test qui discrimine l'ancien et le nouveau comportement :
+
+1. ✅ **Rate limiting + quotas réels** (`MAX_GROUPS_PER_KEY`, `MAX_OPS_PER_GROUP`,
+   `MAX_WRITES_PER_MIN`, `MAX_SSE_PER_KEY` déclarés et jamais utilisés) + throttle sur
+   `GET /groups/resolve/{share_code}` (8 caractères, alphabet 29) — `7ef36a0`, `1658e58`.
+   Defense in depth encore possible : `rate_limit` dans le Caddyfile amont.
+   Non fait (choix produit) : la rotation du code/jeton — elle déconnecterait les autres membres.
+2. ✅ **Backup & tokens** : `allowBackup="false"` + `xml/data_extraction_rules.xml`, `ct_eq`
+   sur le jeton de groupe — `af7cfdf`, `7ef36a0`.
+3. ✅ **Pages légale + purge** : `public/privacy.html` (le contact y figure), item de menu dans
+   l'app, purge serveur des groupes inactifs (RGPD) — `7c1db17`. Reste : confirmer l'adresse de
+   contact et la dénomination de l'éditeur (marquées en commentaire HTML).
+4. ✅ **Bugs mobile + release** : BACK ferme les dialogues, export JSON/CSV natif (Filesystem +
+   Share), `version_code` + `scripts/release-mobile.sh` + CI — `43aec13`, `c140898`.
 
 **Décision don (11/11) : bouton PayPal conservé dans les builds des stores.** Risque assumé :
 Play Payments §4 (exception organismes non lucratifs vérifiés) et Apple 3.1.1 (dons in-app
