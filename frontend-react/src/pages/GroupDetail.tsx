@@ -160,8 +160,10 @@ export function GroupDetail() {
   async function runExport(fn: () => Promise<void>) {
     try {
       await fn()
-    } catch {
-      toast.error('Export impossible')
+    } catch (e) {
+      // Le message compte : « Export impossible » sans raison a coüte une demi-heure
+      // de diagnostic sur emulatedur (l'erreur reelle etait l'encoding du plugin).
+      toast.error(`Export impossible : ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 

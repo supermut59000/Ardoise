@@ -2,8 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const nativeMock = vi.hoisted(() => ({ isNative: true, documentsDenied: false }))
 const fsMock = vi.hoisted(() => ({
-  writeFile: vi.fn(async (opts: { path: string; directory: string }) => {
+  writeFile: vi.fn(async (opts: { path: string; directory: string; encoding?: string }) => {
     if (opts.directory === 'Documents' && nativeMock.documentsDenied) throw new Error('EACCES')
+    // Le plugin REEL jette l'erreur quand data est une chaine claire et qu'aucun
+    // encoding n'est demande. Le mock reproduit cette regle : sans lui, le test
+    // passait sur un export reellement casse (decouvert sur l'emulateur).
+    if (!opts.encoding) throw new Error('encoding is required for non-base64 data')
     return { uri: `file:///app/${opts.directory}/${opts.path}` }
   }),
 }))
@@ -13,10 +17,18 @@ vi.mock('@capacitor/core', () => ({ Capacitor: { isNativePlatform: () => nativeM
 vi.mock('@capacitor/filesystem', () => ({
   Filesystem: fsMock,
   Directory: { Documents: 'Documents', Data: 'Data' },
+  // Sans cette exportation, `Encoding.UTF8` vaut undefined et le test echoue sur
+  // une raison technique au lieu de verifier le comportement.
+  Encoding: { UTF8: 'utf8' },
 }))
 vi.mock('@capacitor/share', () => ({ Share: shareMock }))
 
 import { exportAllJson } from './export'
+import { todayIso } from './format'
+
+// Le nom du fichier porte la date du jour : le coder en dur faisait echouer le test
+// au passage de minuit.
+const FILE = `ardoise-tout-${todayIso()}.json`
 
 beforeEach(() => {
   nativeMock.isNative = true
@@ -38,12 +50,13 @@ describe('export dans l app native (WebView)', () => {
     expect(fsMock.writeFile).toHaveBeenCalledWith(
       expect.objectContaining({
         directory: 'Documents',
+        encoding: 'utf8',
         data: expect.stringContaining('"app": "ardoise"'),
       }),
     )
     expect(shareMock.share).toHaveBeenCalledWith({
       title: 'Ardoise — export',
-      url: 'file:///app/Documents/ardoise-tout-2026-11-11.json',
+      url: `file:///app/Documents/${FILE}`,
       dialogTitle: 'Enregistrer l’export',
     })
     // L'ancre blob, inutilisable en WebView, n'est plus utilisee sur native.
@@ -56,7 +69,7 @@ describe('export dans l app native (WebView)', () => {
     const dirs = fsMock.writeFile.mock.calls.map((c) => (c[0] as { directory: string }).directory)
     expect(dirs).toEqual(['Documents', 'Data'])
     expect(shareMock.share).toHaveBeenCalledWith(
-      expect.objectContaining({ url: 'file:///app/Data/ardoise-tout-2026-11-11.json' }),
+      expect.objectContaining({ url: `file:///app/Data/${FILE}` }),
     )
   })
 

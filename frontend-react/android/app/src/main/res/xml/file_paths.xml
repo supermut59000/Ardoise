@@ -1,5 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Racines exposees par le FileProvider de Capacitor (partage de fichiers).
+
+     L'export de l'app ecrit dans un repertoire de Filesystem puis appelle
+     Share.share(), qui convertit le chemin en content:// VIA ce FileProvider.
+     Si le repertoire d'ecriture n'a pas de racine ici, Android jette
+     « Failed to find configured root that contains … » (verifie sur l'emulateur
+     le 2026-11-12 : le template ne declarait que external-path et cache-path,
+     alors que Directory.Documents / Directory.Data tombent ailleurs).
+
+     Les cinq racines couvrent tous les Directory du plugin Filesystem
+     (Documents, Data, Library, Cache, tmp) : l'export ne peut plus echouer pour
+     une raison de configuration. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
+    <external-path name="external" path="." />
+    <external-files-path name="external_files" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
 </paths>

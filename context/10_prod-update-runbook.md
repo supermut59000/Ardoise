@@ -165,7 +165,52 @@ sudo systemctl enable --now ardoise-purge.timer
 La purge lit la base directement (pas de clé API dans le timer) — mais elle prend le verrou
 d'écriture SQLite : le timer est calé à 04:15 + délai aléatoire pour cette raison.
 
-## 9. Côté mobile : régénérer l'artefact
+## 9. Pre-test émulateur contre la VRAIE prod (2026-11-12) — résultats
+
+APK release (`fr.ouiouibaguette.ardoise`, signature `f21867b6…`) installé sur l'émulateur
+Android 14 (1080×2400, AVD `vroomvroom`), build pointe sur `https://Ardoise.ouiouibaguette.fr/api/v1`.
+Données de test : groupe « Le week-end lyonnais », 4 participants (Nina, Marco, Yanis, Camille),
+6 dépenses, 599,85 €.
+
+| Ce qu'on testait | Résultat |
+|---|---|
+| Créer un groupe (local) → le partager | ✅ le serveur a émis `groupId=a88db5a1…`, `shareCode=HXBKUJP7`, `token=sk_g_b97m…` |
+| Heartbeat MAU | ✅ `/system/stats` → `monthly_users: 1`, `users_capacity: 80000`, `next_tier_at: 12` |
+| Panneau Dons lu depuis la prod | ✅ affiche « capacité 80 000 » et « prochain palier : 12,00 € (120 000 utilisateurs) » (pas le libellé legacy « objectif ») |
+| Ré-join à zéro (`pm clear` → saisir le code) | ✅ les 6 dépenses et les 4 participants reviennent de la prod — multi-appareils validé |
+| BACK depuis le formulaire d'ajout | ✅ ramène sur le groupe au lieu de fermer l'app (et le clavier est fermé avant, comme attendu) |
+| Lien « Confidentialité & données » dans l'app | ✅ ouvre un Chrome Custom Tab sur `ardoise.ouiouibaguette.fr` (page **actuellement déployée** : celle avec le contact placeholder — la version corrigée est commitée mais pas encore déployée) |
+| Export CSV/JSON | ❌ **cassé, puis corrigé pendant ce test** — voir ci-dessous |
+
+### Trois pièges trouvés sur appareil (et pas en tests unitaires)
+
+1. **`Filesystem.writeFile` sans `encoding`** : le plugin attend du base64 et JETTE l'erreur
+   sur une chaîne claire (« If you do not provide encoding and use non-base64 data, an error
+   will be thrown »). L'export échouait systématiquement → corrigé avec `Encoding.UTF8`.
+   Le test unitaire moquait le plugin et ne pouvait pas voir ça ; le mock reproduit désormais
+   la règle du plugin (il échoue si `encoding` manque).
+2. **FileProvider sans racine pour le répertoire d'écriture** : `android:
+   Failed to find configured root that contains /data/data/.../files/ardoise-….csv` — le
+   template Capacitor ne déclarait que `external-path` et `cache-path`. Les cinq racines
+   (`external`, `external-files-path`, `external-cache-path`, `files-path`, `cache-path`) sont
+   maintenant déclarées → le Share sheet affiche bien « Sharing 1 file ».
+3. **Le cache du service worker survit à `adb install -r`** : le code neuf était en place mais
+   l'app servait l'ancien bundle (le toast affichait encore l'ancien message). `pm clear` règle
+   la question — et c'est exactement ce qu'un utilisateur qui met à jour depuis le Play Store ne
+   vivra PAS : à surveiller (le prompt de mise à jour du PWA doit rester juste).
+
+### Ce qu'il reste à faire pour la prod
+
+- Redéployer (`git pull` + `sh scripts/deploy.sh`) : la nouvelle page de confidentialité
+  (contact `reslingermathis@gmail.com`) et le toast d'export détaillé ne sont pas encore en ligne.
+- Tester sur le téléphone avec le code **HXBKUJP7** (rejoindre « Le week-end lyonnais ») : c'est
+  le test multi-appareils réel — créer une dépense sur le téléphone doit la faire apparaître sur
+  l'émulateur à la synchro suivante (≤ 20 s ou tout de suite via le wake SSE).
+- Nettoyage après : supprimer le groupe de test (menu du groupe → Supprimer le groupe) sur les
+  deux appareils, ou le laisser : la purge des 12 mois l'emportera.
+
+
+## 10. Côté mobile : régénérer l'artefact
 
 L'AAB `dist/Ardoise-v1.0.0.aab` (10/11) ne contient PAS ces correctifs (BACK, export,
 backup désactivé, cooldown 429, lien Confidentialité). Sur le poste de dev, **arbre propre** :
@@ -177,7 +222,7 @@ scripts/release-mobile.sh 1.0.0                   # sans --allow-dirty pour une 
 ```
 
 
-## 10. Chantiers ouverts ce jour‑là — tous fermés le 11/11
+## 11. Chantiers ouverts ce jour‑là — tous fermés le 11/11
 
 Fermés dans cet ordre, chacun avec un test qui discrimine l'ancien et le nouveau comportement :
 

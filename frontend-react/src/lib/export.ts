@@ -202,13 +202,19 @@ export function buildCsvExport(members: Member[], expenses: Expense[]): string {
  */
 async function download(filename: string, mime: string, text: string): Promise<void> {
   if (Capacitor.isNativePlatform()) {
-    const { Filesystem, Directory } = await import('@capacitor/filesystem')
+    const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem')
     const { Share } = await import('@capacitor/share')
+    // encoding UTF8 est OBLIGATOIRE : sans lui le plugin attend du base64 et JETTE
+    // l'erreur sur une chaine claire (« If you do not provide encoding and use
+    // non-base64 data, an error will be thrown ») — verifie sur l'emulateur, les
+    // tests mocks ne pouvaient pas le voir.
+    const write = (directory: typeof Directory.Documents | typeof Directory.Data) =>
+      Filesystem.writeFile({ path: filename, data: text, directory, encoding: Encoding.UTF8 })
     let uri: string
     try {
-      uri = (await Filesystem.writeFile({ path: filename, data: text, directory: Directory.Documents })).uri
+      uri = (await write(Directory.Documents)).uri
     } catch {
-      uri = (await Filesystem.writeFile({ path: filename, data: text, directory: Directory.Data })).uri
+      uri = (await write(Directory.Data)).uri
     }
     // Capacitor convertit le chemin en content:// via le FileProvider declare
     // dans le manifest — c'est ce qui rend le fichier partageable sans permission.
