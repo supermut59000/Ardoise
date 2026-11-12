@@ -67,7 +67,18 @@ export function useSync() {
     }
     const onOffline = () => setOnline(false)
     const onVisible = () => {
-      if (document.visibilityState === 'visible') trigger()
+      if (document.visibilityState === 'visible') {
+        trigger() // its sync pass re-reconciles (re-opens) the streams
+      } else {
+        // A hidden app (folded phone, abandoned tab) needs no live wakes:
+        // release the SSE stream so it stops occupying a server user-slot.
+        // The sync on `visible` catches up everything missed (20 s poll too).
+        multi?.abort()
+        multi = null
+        multiKey = ''
+        for (const ac of streams.values()) ac.abort()
+        streams.clear()
+      }
     }
     let debounce: number | undefined
     const onLocalChange = () => {

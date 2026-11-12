@@ -16,7 +16,7 @@
 | PWA / SW | **vite-plugin-pwa** (Workbox) | Replaces hand-rolled sw.js: precache, update flow, Background Sync where supported |
 | Backend | FastAPI + SQLAlchemy 2.0 + Pydantic 2 + Alembic | Same as VroomVroom |
 | DB | MariaDB (or Postgres) | Same as VroomVroom; op log is a simple append table |
-| Auth / sharing | **Share-code join + automatic QR** (see 03, decisions D6/D39/D40) | Manual fallback plus one-scan setup; QR is a reusable trusted-friends bearer credential, not a one-time token |
+| Auth / sharing | **Share-code join + automatic QR + per-group tokens** (see 03, decisions D6/D39/D40/D45) | Two-layer auth: `X-API-Key` (server identity) + `X-Group-Token` (group membership). QR codes carry only the group token — leaked QR = one group affected, not all.
 | Deploy | Docker Compose on homelab, reverse proxy, `*.home.ouiouibaguette.fr` | Same as VroomVroom |
 
 ## Domain model

@@ -369,3 +369,26 @@ Ran `/app-audit` again; the user chose to fix B1, B2, B3, F1, S1, S2 with discri
 - *How*: fan each group's in-process broadcast channel into one mpsc per connection (a forwarder exits when its send errors, i.e. when the client dropped the stream, so no task outlives the connection). Frontend: `openGroupEventStreams` in `client.ts`, multi-stream reconciliation in `use-sync.ts`.
 - *Divergence from the maintenance rule*: this is a Rust-only endpoint; the Python backend has no equivalent. Documented exception to "contract changes land in Python first" (fiche 06) because the Python stack physically cannot hold the streams this removes (15-stream wall). The frontend falls back to per-group streams on 404, so a deployment behind the Python backend keeps working unchanged.
 - *Status*: active. Verified by 16/16 Rust tests, 180/180 frontend tests, 18/18 network parity, and a live smoke test.
+
+**D45 - 2026-10-13 - Zero-trust: per-group access tokens**
+- *Decision*: Replace the single `API_KEY` as the sole group access credential with a two-layer auth model. The `API_KEY` proves server identity; each group gets its own `groupToken` (`sk_g_<32bytes>`) that proves group membership. Invite links carry the group token, not the server key.
+- *Rationale*: The single API key was a skeleton key — if leaked from `localStorage`, an attacker accessed ALL groups. QR invites embedded the server key in the URL hash. With per-group tokens: leaked QR = only 1 group affected; leaked server key = no group accessible without group tokens.
+- *How*: 
+  - Backend: `group_token` column on `groups` table; `sk_g_<base64url_32bytes>` generated on register; `X-Group-Token` header validated on all group data endpoints; `X-API-Key` validated in middleware.
+  - Frontend: `lib/groupToken.ts` store; `client.ts` injects `X-Group-Token` on group requests; `invite.ts` sends `token=` instead of `key=` in URL hash; `ShareDialog` uses group token in QR codes.
+  - Dev mode (empty API_KEY): group token checking is disabled entirely for local development.
+- *Alternatives considered*: 
+  - JWT tokens: overkill for friends-scale.
+  - IP-based access control: not viable for mobile users.
+  - Per-user accounts: out of scope for this self-hosted app.
+- *Status*: implemented. 22 Rust tests, 180 frontend tests pass. Production deployment pending.
+
+### D46 - 2026-10-23 - Hidden tabs release their SSE stream
+
+When the document becomes `hidden`, `use-sync.ts` aborts the user's SSE stream (multi or per-group fallback) and drops its reconciliation key, so the next `visible` triggers a normal sync pass that re-opens the stream. A hidden app (folded phone, abandoned tab) therefore stops occupying a server user-slot (1 stream + its share of the ~93 KB/user of fiche 07 §5).
+
+- *Rationale*: on small boxes RAM binds at ~93 KB per **connected** user, and the sizing tables of fiche 05 assume only a fraction c of the fleet is connected at peak. Folded phones and parked tabs were the silent majority of that "connected" set — alive, billing RAM, watched by nobody. The wake is a hint, the sync is the truth (D42), so a missed wake while hidden is caught by the sync on `visible` (plus the 20 s poll); worst-case catch-up is unchanged for anyone actually looking at the app.
+- *How*: the `visibilitychange` handler's hidden branch aborts the stream controllers and resets the reconcile key; no protocol change, the server sees a plain stream close.
+- *Not done*: server-side idle retirement of streams (the $12-challenge Fortran trick of closing finished connections under pressure). Only worth it if RAM still binds after the Caddy h2c cutover (fiche 06), which halves the per-connection cost this decision reduces the count of.
+- *Status*: implemented. 3 new vitest tests (mount/hidden/visible cycle, idempotent hidden, no re-open while hidden); 188/188 frontend tests, `tsc -b` clean. Measured RAM impact to be taken on the next cgroup ceiling run (fiche 08) — it scales with the hidden share of the fleet, unknown until deployed.
+

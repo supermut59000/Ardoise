@@ -2,6 +2,7 @@ import { db, ingestOps, type ArdoiseDB } from '@/db/dexie'
 import * as client from './client'
 import { SyncError, toWire } from './client'
 import type { Operation } from './operation'
+import { setGroupToken } from '@/lib/groupToken'
 
 export interface SyncResult {
   pushed: number
@@ -151,8 +152,18 @@ export async function syncGroup(
       // Server lost the group entirely: re-register (may mint a new share
       // code) and re-seed the full log from this device.
       const info = await client.registerGroup(groupId)
+      if (info.groupToken) setGroupToken(info.groupId, info.groupToken)
       await resetForReseed(groupId, database, info.shareCode, info.serverGeneration)
       return syncGroup(groupId, database, true, true)
+    }
+    if (!healed && e instanceof SyncError && e.status === 403) {
+      // Missing/stale group token (first sync after the zero-trust update, or a
+      // token minted server-side): re-register is idempotent and returns the
+      // current token — store it and retry once. No reseed: the data is intact,
+      // we just lacked the credential.
+      const info = await client.registerGroup(groupId)
+      if (info.groupToken) setGroupToken(info.groupId, info.groupToken)
+      return syncGroup(groupId, database, true)
     }
     throw e
   }
@@ -189,6 +200,8 @@ export async function countUnsyncedShared(database: ArdoiseDB = db): Promise<num
 /** Register a local group on the server, store its share code, and push it. */
 export async function shareGroup(groupId: string, database: ArdoiseDB = db): Promise<string> {
   const info = await client.registerGroup(groupId)
+  // Store the token so ShareDialog can build the scoped invite link/QR.
+  if (info.groupToken) setGroupToken(info.groupId, info.groupToken)
   const existing = await database.syncState.get(groupId)
   await database.syncState.put({
     groupId,
@@ -204,6 +217,10 @@ export async function shareGroup(groupId: string, database: ArdoiseDB = db): Pro
  *  Returns the joined group id. */
 export async function joinGroup(shareCode: string, database: ArdoiseDB = db): Promise<string> {
   const info = await client.resolveCode(shareCode.trim().toUpperCase())
+  // Store group token from resolve response
+  if (info.groupToken) {
+    setGroupToken(info.groupId, info.groupToken)
+  }
   const existing = await database.syncState.get(info.groupId)
   if (!existing) {
     await database.syncState.put({

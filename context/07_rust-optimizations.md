@@ -197,9 +197,52 @@ section 5) is untouched; this trims the per-connection extras.
 
 ## What was deliberately NOT done
 
-- **No jemalloc:** swapping the process allocator is not a pure micro; it
-  wants a full regression pass (unit tests plus the cgroup ceiling run)
-  before it earns its 5 to 15%. Revisit if RSS still binds.
+- **No `mmap_size` on the reader pool (tested 2026-10-23, rejected):**
+  every top submission of the $12 Server Challenge
+  (github.com/arjaythedev/twelve-dollar-server-challenge) maps the DB file
+  (256 MiB–1 GiB) to drop the per-query memcpy. Tested here with the same
+  256 MiB pragma on the 8 read-only connections: no change on point
+  reads (get_group p50 0.217 → 0.215 ms), but a **18 % regression on the
+  catch-up pull** — 50k-op pull, 1 core (taskset), 3-pass median:
+  p50 393 ms without, 464 ms with. Their workload is small JSON answers
+  on index lookups; ours is bulk scans that serialize to tens of MB of
+  JSON, where the mapped pages fight the serialization buffer for
+  cache/TLB on a single core. SQLite's page cache + memcpy is faster here.
+  Other challenge ideas checked against this codebase and already covered:
+  group commit without timer (our measured grace window is better),
+  keep-alive 75 s (hyper H1 doesn't expose it; the real lever is the
+  Caddy h2c cutover of fiche 06 — one connection per user), direct
+  serving without proxy (tried, fiche 06: Caddy = TLS + h2).
+
+- **No jemalloc (measured 2026-10-23, rejected):** A/B on the connection-
+  cost rig below, tikv-jemallocator 0.7 behind a `#[global_allocator]`
+  feature flag, same 1000-connection steps: h1 idle 58.3 vs 48.0 KB/conn,
+  h2 SSE 75.2 vs 54.8 KB/conn — **~20 % worse**, plus it grabbed
+  transparent huge pages (190 MB `AnonHugePages` at 3000 conns) the glibc
+  build never touched. glibc is not the waste; the per-connection floor is
+  structural. Revisit only if the buffer-shrinking option below proves out.
+
+- **No per-connection buffer shrinking (2026-10-23, the only remaining
+  micro, not done):** connection-cost rig (1000-conns steps, release
+  binary, glibc, 12-core dev box):
+
+  | Step | KB/conn (marginal) | What it is |
+  |---|---|---|
+  | raw TCP, zero bytes | 32.8 | tokio task + hyper `Auto` conn state waiting for the first byte (incl. 8 KB header + 8 KB read-buf reserves) |
+  | + h1 keep-alive | 48.0 | +15.2: h1 write buffers, header maps |
+  | + h1 SSE stream | 52.9 | +20 over raw: Sse state, broadcast receiver, mpsc, forwarder task, 15 s keepalive timer |
+  | + h2 SSE stream | 54.8 | +22 over raw: h2 pre-reserves 16 KB write buffer + 4 KB HPACK decoder |
+
+  A user on h1 holds 2 conns ≈ 101 KB, matching the 93 KB/user of section 5.
+  **h2 is NOT cheaper per connection** (h2's 16 KB write-buffer pre-allocation
+  costs more than h1's lazy buffers) — h2c's win is purely merging 2 conns
+  into 1: 101 → ~55 KB/user, ≈1.8x. `glibc` tunables tested both ways
+  (`MALLOC_ARENA_MAX=2` ± nothing, consistent with section 5). The structural
+  floor (32.8 KB raw) could come down ~10-20 KB by replacing `axum::serve`
+  with a hand-rolled hyper accept loop that lowers `max_buf_size`/h2
+  `max_send_size` — ~100 lines, touches graceful shutdown, and the gain is
+  unproven until measured. Do it only if RAM still binds after the h2c
+  cutover AND hidden-close (D46).
 
 - **No tokio worker tuning:** M:N scheduler, 1 worker per core by default;
   17k sockets on one worker measured fine.

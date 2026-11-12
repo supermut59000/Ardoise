@@ -4,7 +4,24 @@ import { foldOps } from './fold'
 import { addExpense, addMember, addSettlement, createGroup, deleteGroup } from './ops'
 import { activeSettlements } from './fold'
 import { PUSH_BATCH, countUnsyncedFor, countUnsyncedShared, joinGroup, leaveGroup, shareGroup, syncAllGroups, syncGroup } from './engine'
+import { clearGroupToken, getGroupToken } from '@/lib/groupToken'
 import type { WireOp } from './client'
+
+// Node's global localStorage is a stub without setItem in this test env, so
+// stand in a Map for the token store (production runs in real browsers).
+vi.mock('@/lib/groupToken', () => {
+  const store = new Map<string, string>()
+  return {
+    getGroupToken: (id: string) => store.get(id) ?? null,
+    setGroupToken: (id: string, t: string) => {
+      store.set(id, t)
+    },
+    clearGroupToken: (id: string) => {
+      store.delete(id)
+    },
+    clearAllGroupTokens: () => store.clear(),
+  }
+})
 
 /**
  * In-memory stand-in for the FastAPI backend, shared by all "devices" in a test.
@@ -15,12 +32,15 @@ import type { WireOp } from './client'
 function installMockServer() {
   const groups = new Map<string, { shareCode: string }>()
   const codes = new Map<string, string>() // shareCode -> groupId
+  const tokens = new Map<string, string>() // groupId -> group token (stable, like the server)
   const ops: (WireOp & { seq: number })[] = []
   let seq = 0
   let generationNumber = 1
   const server = {
     offline: false,
     authFail: false,
+    /** Groups that enforce the x-group-token header (zero-trust mode). */
+    gatedGroups: new Set<string>(),
     ops,
     groups, // live reference so tests can assert what is (not) registered
     requests: 0,
@@ -29,6 +49,7 @@ function installMockServer() {
     wipe() {
       groups.clear()
       codes.clear()
+      tokens.clear()
       ops.length = 0
       seq = 0
       generationNumber++
@@ -65,14 +86,25 @@ function installMockServer() {
         const shareCode = `CODE${groups.size + 1}`
         groups.set(gid, { shareCode })
         codes.set(shareCode, gid)
+        tokens.set(gid, `sk_g_${gid}`)
       }
-      return json({ groupId: gid, shareCode: groups.get(gid)!.shareCode, serverGeneration: `gen-${generationNumber}` })
+      return json({
+        groupId: gid,
+        shareCode: groups.get(gid)!.shareCode,
+        serverGeneration: `gen-${generationNumber}`,
+        groupToken: tokens.get(gid),
+      })
     }
 
     if ((m = path.match(/^\/api\/v1\/groups\/resolve\/(.+)$/)) && method === 'GET') {
       const gid = codes.get(m[1])
       if (!gid) return json({ detail: 'not found' }, 404)
-      return json({ groupId: gid, shareCode: m[1], serverGeneration: `gen-${generationNumber}` })
+      return json({
+        groupId: gid,
+        shareCode: m[1],
+        serverGeneration: `gen-${generationNumber}`,
+        groupToken: tokens.get(gid),
+      })
     }
 
     if ((m = path.match(/^\/api\/v1\/groups\/([^/]+)\/sync$/)) && method === 'POST') {
@@ -81,6 +113,12 @@ function installMockServer() {
       // the push-then-pull client would 404 here and fail loudly.
       const gid = m[1]
       if (!groups.has(gid)) return json({ detail: 'not registered' }, 404)
+      if (server.gatedGroups.has(gid)) {
+        // HTTP headers are case-insensitive; the mock fetch passes a plain object.
+        const h = init?.headers as Record<string, string> | undefined
+        const tok = h ? Object.entries(h).find(([k]) => k.toLowerCase() === 'x-group-token')?.[1] : undefined
+        if (tok !== tokens.get(gid)) return json({ detail: 'Jeton de groupe invalide' }, 403)
+      }
       if (Number(body.since) < 0) return json({ detail: 'since must be >= 0' }, 422)
       server.pushCalls++
       let accepted = 0
@@ -517,5 +555,26 @@ describe('idempotent repeated sync', () => {
     expect(after).toBe(before)
     // server op count also stable (no duplicate pushes)
     expect(server.ops.filter((o) => o.groupId === g).length).toBe(4)
+  })
+})
+
+describe('group token (zero-trust)', () => {
+  it('shareGroup stores the group token from the register response', async () => {
+    const db1 = await freshDb()
+    const g = await seedGroup(db1)
+    await shareGroup(g, db1)
+    expect(getGroupToken(g)).toBe(`sk_g_${g}`)
+  })
+
+  it('recovers a missing token on 403 (first sync after the zero-trust update)', async () => {
+    const db1 = await freshDb()
+    const g = await seedGroup(db1)
+    await shareGroup(g, db1)
+    // The server now enforces the token, but this legacy device never stored it.
+    server.gatedGroups.add(g)
+    clearGroupToken(g)
+    const res = await syncGroup(g, db1)
+    expect(res).toEqual({ pushed: 0, pulled: 0 })
+    expect(getGroupToken(g)).toBe(`sk_g_${g}`)
   })
 })

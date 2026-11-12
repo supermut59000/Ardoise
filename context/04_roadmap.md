@@ -69,3 +69,11 @@ See decisions D22 through D28. Highlights: member avatars (colour + initials), h
 - Balances + a single "who pays whom" list, nothing else on the main screen.
 - No ads, no account wall, no upsell.
 - Instant, offline, yours.
+
+## Phase 5 - Zero-trust auth (in progress 2026-10-13)
+
+Two-layer authentication: `X-API-Key` (server identity) + `X-Group-Token` (group membership).
+- **Backend (Rust)**: `group_token` column on `groups` table; `sk_g_<32bytes>` generated on register; `X-Group-Token` header validated on all group data endpoints; dev mode (empty API_KEY) skips token checking. 22 tests pass.
+- **Frontend**: `lib/groupToken.ts` store; `client.ts` injects `X-Group-Token` on group requests; `invite.ts` sends `token=` in URL hash; `ShareDialog` uses group token in QR codes. 180 tests pass.
+- **Invite UX**: QR code carries only the group token — forwarded QR leaks one group, not the server key.
+- **Next**: deploy to production and verify.

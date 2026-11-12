@@ -6,8 +6,9 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/compone
 import { Button } from '@/components/ui/button'
 import { shareGroup } from '@/sync/engine'
 import { SyncError } from '@/sync/client'
-import { AUTH_SUCCESS_EVENT, getApiKey, promptForApiKey } from '@/lib/auth'
+import { AUTH_SUCCESS_EVENT, promptForApiKey } from '@/lib/auth'
 import { buildAutomaticInvite } from '@/lib/invite'
+import { getGroupToken } from '@/lib/groupToken'
 import { syncPushGroups } from '@/lib/push'
 
 interface Props {
@@ -24,8 +25,7 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
   const [retryAfterAuth, setRetryAfterAuth] = useState(false)
   const [qrDataUrl, setQrDataUrl] = useState('')
 
-  // Resume the exact share action that opened the password dialog. Unlike an
-  // ordinary sync pass, a not-yet-shared group has no syncState row to retry.
+  // Resume the exact share action that opened the password dialog.
   useEffect(() => {
     const retry = () => {
       if (retryAfterAuth) {
@@ -43,7 +43,6 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
     setCode(null)
     setCopied(null)
     setLoading(true)
-    // Registering is idempotent: opening this again returns the same code.
     shareGroup(groupId)
       .then((c) => {
         setCode(c)
@@ -62,9 +61,11 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
       .finally(() => setLoading(false))
   }, [open, groupId, onOpenChange])
 
-  const link = code ? `${window.location.origin}/?join=${code}` : ''
-  const apiKey = getApiKey() ?? ''
-  const automaticLink = code ? buildAutomaticInvite(window.location.origin, code, apiKey) : ''
+  // Build invite link with group token (not server API key)
+  const groupToken = getGroupToken(groupId) ?? ''
+  const automaticLink = code && groupToken
+    ? buildAutomaticInvite(window.location.origin, code, groupToken)
+    : ''
 
   useEffect(() => {
     if (!automaticLink) {
@@ -121,7 +122,7 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
               {copied === 'code' ? <Check className="size-5 text-emerald-500" /> : <Copy className="size-5 text-muted-foreground" />}
             </button>
 
-            <Button variant="outline" className="w-full" onClick={() => copy(link, 'link')}>
+            <Button variant="outline" className="w-full" onClick={() => copy(automaticLink, 'link')}>
               {copied === 'link' ? <Check className="size-4" /> : <Link2 className="size-4" />}
               Copier le lien d'invitation
             </Button>
@@ -135,9 +136,7 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
                   className="mx-auto size-56 rounded-lg bg-white p-2"
                 />
                 <p className="text-xs text-muted-foreground text-balance">
-                  {apiKey
-                    ? "Ce QR contient le code du groupe et le mot de passe du serveur. Montrez-le uniquement aux personnes de confiance."
-                    : "Ce QR contient le code du groupe. Aucun mot de passe serveur n'est configure sur cet appareil."}
+                  Ce QR contient le code du groupe et le jeton d'acces. Un ami qui l'ouvre rejoint ce groupe uniquement — meme s'il le forward, les autres groupes restent proteges.
                 </p>
               </div>
             )}
