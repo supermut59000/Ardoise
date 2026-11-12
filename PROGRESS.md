@@ -184,3 +184,21 @@ Compteurs : **cargo 58/58** (33 → 58), **vitest 223/223** (200 → 223), tsc p
 - `StatusBarStyle.Dark` = texte CLAIR, `Light` = texte SOMBRE.
 - Jamais `git add -A` sur des branches de publication.
 - `set -o pipefail` dans les chaînes de build.
+
+## 2026-11-12 (apres-midi) — App Links + AAB de store
+
+- Decision utilisateur : committer son WIP (invite/engine/use-sync, commits `5dbe2ff`
+  `0e43a4c`) puis builder ; implementer les **App Links** maintenant.
+- QR desormais `https://ardoise.ouiouibaguette.fr/join/<CODE>[#token=…]` : le code dans le
+  chemin (filtre Android), le jeton dans le fragment (jamais dans les journaux). Le binaire sert
+  `/.well-known/assetlinks.json` depuis `ASSET_LINK_FINGERPRINTS` (404 si non configure).
+- Verifie sur l'emulateur (donnees effacees) : `am start -a VIEW -d …/join/HXBKUJP7` → l'app
+  s'ouvre, rejoint le groupe, les 6 depenses arrivent de la prod. Sans l'empreinte sur le
+  serveur, Android laisse le lien au **navigateur** (verifie : Chrome a ouvert l'app web).
+- **AAB du Store** : `dist/Ardoise-v1.0.0-1.aab` (sha256 `caa097c3…`, commit `0e43a4c`,
+  versionCode 1, targetSdk 36, signature release `f21867b6…`) via `scripts/release-mobile.sh`.
+- Captures Store : `/tmp/ardoise-store-shots/` — 10 fichiers numerotes (clair + sombre).
+- Reste : (1) redemarrer le service avec `ASSET_LINK_FINGERPRINTS` (l'empreinte de l'upload key
+  est dans `deploy/ardoise.service`) puis `pm verify-app-links --re-verify` ; (2) ajouter
+  l'empreinte de la cle d'application Play App Signing a la liste ; (3) captures TABLETTES
+  (AVD 10" a creer) si Play les reclame ; (4) track interne 14 j si compte personnel recent.
