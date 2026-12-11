@@ -308,7 +308,7 @@ export function GroupDetail() {
               </div>
               <p className="text-sm text-muted-foreground text-balance">
                 {members.length === 0
-                  ? "Ajoutez d'abord des participants, puis touchez + pour votre première dépense."
+                  ? "Ajoutez d'abord des participants, puis utilisez le bouton + pour la première dépense."
                   : 'Aucune dépense. Ajoutez-en une avec le bouton +.'}
               </p>
             </div>
