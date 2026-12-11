@@ -32,7 +32,7 @@ export function DeleteGroupDialog({ groupId, groupName, open, onOpenChange }: Pr
       await deleteGroup(groupId)
       onOpenChange(false)
       navigate('/')
-      toast.success(`Groupe "${groupName}" supprime`)
+      toast.success(`Groupe "${groupName}" supprimé`)
     } catch {
       toast.error('Suppression impossible')
       setDeleting(false)
@@ -45,8 +45,8 @@ export function DeleteGroupDialog({ groupId, groupName, open, onOpenChange }: Pr
         <DialogTitle>Supprimer le groupe ?</DialogTitle>
         <DialogDescription>
           {shared
-            ? `"${groupName}" est partage : il sera supprime pour tous les participants, avec toutes ses depenses.`
-            : `"${groupName}" et toutes ses depenses seront supprimes.`}
+            ? `"${groupName}" est partagé : il sera supprimé pour tous les participants, avec toutes ses dépenses.`
+            : `"${groupName}" et toutes ses dépenses seront supprimés.`}
         </DialogDescription>
         <div className="flex justify-end gap-2">
           <DialogClose asChild>

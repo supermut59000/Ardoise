@@ -64,18 +64,21 @@ export function Groups() {
       void syncPushGroups() // follow the new group's notifications too
       navigate(`/g/${groupId}`)
     } catch (e) {
+      // Keep the code in the input on ANY failure: an invite link opened
+      // while the server is unreachable already stripped ?join= from the
+      // URL, and the friend has no other copy of the code.
+      setJoinCode(trimmed)
       if (e instanceof SyncError && e.status === 401) {
         // First-run friend flow: remember the code (and show it in the input)
         // so entering the password does not lose the invite.
         pendingJoin.current = trimmed
-        setJoinCode(trimmed)
         promptForApiKey()
+      } else if (e instanceof SyncError && e.status === 404) {
+        // The server answered: the code simply does not exist. Never confuse
+        // this with a missing credential (401 → password dialog above).
+        toast.error('Code invalide. Le code reste saisi, réessayez.')
       } else {
-        // Keep the code in the input on ANY failure: an invite link opened
-        // while the server is unreachable already stripped ?join= from the
-        // URL, and the friend has no other copy of the code.
-        setJoinCode(trimmed)
-        toast.error('Code invalide ou serveur injoignable. Le code reste saisi, reessayez.')
+        toast.error('Serveur injoignable. Le code reste saisi, réessayez.')
       }
     } finally {
       setJoining(false)
@@ -110,7 +113,7 @@ export function Groups() {
       if (result.imported > 0) {
         toast.success(`${result.imported} operation${result.imported > 1 ? 's' : ''} importee${result.imported > 1 ? 's' : ''}`)
       } else {
-        toast.info('Rien de nouveau dans ce fichier, tout etait deja present.')
+        toast.info('Rien de nouveau dans ce fichier, tout était déjà présent.')
       }
       if (result.relinked > 0) {
         toast.success(`Synchronisation reactivee pour ${result.relinked} groupe${result.relinked > 1 ? 's' : ''}`)
@@ -156,7 +159,7 @@ export function Groups() {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onSelect={() => setTheme(isDark ? 'light' : 'dark')}>
-              {isDark ? <Sun /> : <Moon />} {isDark ? 'Theme clair' : 'Theme sombre'}
+              {isDark ? <Sun /> : <Moon />} {isDark ? 'Thème clair' : 'Thème sombre'}
             </DropdownMenuItem>
             {showInstall && (
               <DropdownMenuItem onSelect={handleInstall}>
@@ -171,7 +174,7 @@ export function Groups() {
             </DropdownMenuItem>
             {/* Apple 5.1.1(i) : la politique doit etre accessible DANS l'app */}
             <DropdownMenuItem onSelect={() => void openExternalUrl(privacyUrl(), 'fullscreen')}>
-              <ShieldCheck /> Confidentialite &amp; donnees
+              <ShieldCheck /> Confidentialité &amp; données
             </DropdownMenuItem>
             {push.state === 'off' && (
               <DropdownMenuItem onSelect={() => void push.enable()} disabled={push.busy}>
@@ -197,7 +200,7 @@ export function Groups() {
                 )
               }}
             >
-              <Download /> Exporter toutes les donnees (JSON)
+              <Download /> Exporter toutes les données (JSON)
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => importInput.current?.click()}>
               <Upload /> Importer un export (JSON)
@@ -227,7 +230,7 @@ export function Groups() {
           placeholder="Nom du groupe (ex : Week-end Bretagne)"
           aria-label="Nom du groupe"
         />
-        <Button type="submit" size="icon" disabled={creating || !name.trim()} aria-label="Creer le groupe">
+        <Button type="submit" size="icon" disabled={creating || !name.trim()} aria-label="Créer le groupe">
           <Plus className="size-5" />
         </Button>
       </form>
@@ -244,7 +247,7 @@ export function Groups() {
             <Users className="size-6" />
           </div>
           <p className="text-sm text-muted-foreground text-balance">
-            Aucun groupe pour l'instant. Creez-en un ci-dessus, ou rejoignez celui d'un ami avec son code.
+            Aucun groupe pour l'instant. Créez-en un ci-dessus, ou rejoignez celui d'un ami avec son code.
           </p>
         </div>
       ) : (
@@ -304,6 +307,11 @@ export function Groups() {
             <LogIn className="size-5" />
           </Button>
         </form>
+        {/* Announce the gate BEFORE the friend hits it: a fresh install that
+            types a code and gets a password dialog with no context reads as a bug. */}
+        <p className="mt-2 text-xs text-muted-foreground">
+          Le serveur peut demander un mot de passe partagé : il est saisi une seule fois, puis mémorisé sur cet appareil.
+        </p>
       </div>
 
       <InstallHelpDialog open={installHelpOpen} onOpenChange={setInstallHelpOpen} />

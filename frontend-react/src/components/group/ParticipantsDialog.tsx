@@ -56,7 +56,7 @@ export function ParticipantsDialog({ groupId, members, referenced, open, onOpenC
 
   async function handleRemove(member: Member) {
     if (referenced.has(member.id)) {
-      toast.error(`${member.name} figure dans des depenses. Retirez-les d'abord.`)
+      toast.error(`${member.name} figure dans des dépenses. Retirez-les d'abord.`)
       return
     }
     try {
@@ -116,8 +116,8 @@ export function ParticipantsDialog({ groupId, members, referenced, open, onOpenC
                 </button>
                 <button
                   onClick={() => handleRemove(m)}
-                  aria-label={locked ? `${m.name} figure dans des depenses` : `Retirer ${m.name}`}
-                  title={locked ? 'Figure dans des depenses' : 'Retirer'}
+                  aria-label={locked ? `${m.name} figure dans des dépenses` : `Retirer ${m.name}`}
+                  title={locked ? 'Figure dans des dépenses' : 'Retirer'}
                   className={`p-1.5 transition-colors ${locked ? 'cursor-not-allowed text-muted-foreground/40' : 'cursor-pointer text-muted-foreground hover:text-destructive'}`}
                 >
                   <Trash2 className="size-4" />
@@ -156,7 +156,7 @@ export function ParticipantsDialog({ groupId, members, referenced, open, onOpenC
               ))}
             </Select>
             <p className="text-xs text-muted-foreground">
-              Preremplit qui a paye et affiche votre solde en haut de l'onglet Soldes.
+              Préremplit qui a payé et affiche votre solde en haut de l'onglet Soldes.
             </p>
           </div>
         )}

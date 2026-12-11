@@ -101,14 +101,14 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
       <DialogContent>
         <DialogTitle>Partager le groupe</DialogTitle>
         <DialogDescription>
-          Donnez ce code (ou le lien) a une autre personne pour qu'elle rejoigne et synchronise ce groupe.
+          Donnez ce code (ou le lien) à une autre personne pour qu'elle rejoigne et synchronise ce groupe.
         </DialogDescription>
 
         {loading && <p className="text-sm text-muted-foreground">Enregistrement...</p>}
 
         {error && (
           <p className="text-sm text-destructive">
-            Connexion au serveur requise pour partager. Reessayez une fois en ligne.
+            Connexion au serveur requise pour partager. Réessayez une fois en ligne.
           </p>
         )}
 
@@ -136,7 +136,7 @@ export function ShareDialog({ groupId, open, onOpenChange }: Props) {
                   className="mx-auto size-56 rounded-lg bg-white p-2"
                 />
                 <p className="text-xs text-muted-foreground text-balance">
-                  Ce QR contient le code du groupe et le jeton d'acces. Un ami qui l'ouvre rejoint ce groupe uniquement — meme s'il le forward, les autres groupes restent proteges.
+                  Ce QR contient le code du groupe et le jeton d'accès. Un ami qui l'ouvre rejoint ce groupe uniquement — même s'il le forward, les autres groupes restent protégés.
                 </p>
               </div>
             )}

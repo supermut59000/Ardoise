@@ -36,7 +36,7 @@ export function EmojiPickerDialog({ value, brand, open, onOpenChange, onSelect }
       <DialogContent className="max-h-[80vh]">
         <DialogTitle>Choisir une icone</DialogTitle>
         <DialogDescription>
-          Elle s'affichera sur la depense pour la reconnaitre d'un coup d'oeil. Tapez une enseigne
+          Elle s'affichera sur la dépense pour la reconnaître d'un coup d'œil. Tapez une enseigne
           pour son logo.
         </DialogDescription>
 

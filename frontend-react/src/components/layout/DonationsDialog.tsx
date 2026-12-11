@@ -177,7 +177,7 @@ export function DonationsDialog({ open, onOpenChange }: Props) {
         {error && !loading && (
           <p className="text-sm text-muted-foreground">
             Stats indisponibles : le serveur n'expose pas encore ce service, ou
-            vous etes hors ligne. Reessayez plus tard.
+            vous êtes hors ligne. Réessayez plus tard.
           </p>
         )}
 

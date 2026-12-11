@@ -106,8 +106,15 @@ export function useSync() {
           try {
             await client.openEventStream(gid, () => trigger(), ac.signal)
             delay = 1_000 // clean close (server restart): retry promptly
-          } catch {
+          } catch (e) {
             if (ac.signal.aborted) return
+            // 401: missing/invalid password. Retrying forever is a 401 storm;
+            // drop the stream and let reconcile re-open it once authenticated
+            // (the sync pass opens the password dialog, throttled).
+            if (e instanceof client.SyncError && e.status === 401) {
+              streams.delete(gid)
+              return
+            }
           }
           if (ac.signal.aborted) return
           await new Promise((r) => setTimeout(r, delay))
@@ -147,6 +154,13 @@ export function useSync() {
               multi = null
               multiKey = ''
               reconcilePerGroup(new Set(ids))
+              return
+            }
+            if (e instanceof client.SyncError && e.status === 401) {
+              // Same storm guard as streamLoop: stop, clear the key so the
+              // next reconcile can re-open once the password is accepted.
+              multi = null
+              multiKey = ''
               return
             }
           }

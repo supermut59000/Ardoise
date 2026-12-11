@@ -39,7 +39,7 @@ export function usePush() {
       } else if (e instanceof SyncError && e.status === 503) {
         toast.error("Les notifications ne sont pas configurees sur ce serveur.")
       } else if (e instanceof SyncError) {
-        toast.error('Serveur injoignable. Reessayez une fois en ligne.')
+        toast.error('Serveur injoignable. Réessayez une fois en ligne.')
       } else {
         toast.error(e instanceof Error ? e.message : 'Activation impossible')
       }

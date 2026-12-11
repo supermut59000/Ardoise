@@ -188,7 +188,7 @@ export function validateSplit(
   const sum = shares.reduce((a, s) => a + s.weight, 0)
   if (mode === 'exact') {
     if (sum !== amountCents) {
-      return 'La somme des montants doit egaler le total de la depense'
+      return 'La somme des montants doit égaler le total de la dépense'
     }
   } else if (mode === 'percent') {
     // Decimal percentages are allowed (33,33 / 33,33 / 33,34): compare at

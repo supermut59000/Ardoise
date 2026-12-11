@@ -160,7 +160,7 @@ describe('buildCsvExport', () => {
   it('emits a header and one row per expense, comma decimals', () => {
     const csv = buildCsvExport(members, [expense()])
     const lines = csv.split('\n')
-    expect(lines[0]).toBe('Date;Description;Montant;Paye par;Repartition')
+    expect(lines[0]).toBe('Date;Description;Montant;Payé par;Repartition')
     expect(lines[1]).toContain('2026-07-13;Courses;30,00;Alice;')
     expect(lines[1]).toContain('Alice: 15,00')
     expect(lines[1]).toContain('Bob: 15,00')

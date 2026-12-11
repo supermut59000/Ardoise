@@ -13,7 +13,7 @@ export function InstallHelpDialog({ open, onOpenChange }: Props) {
       <DialogContent>
         <DialogTitle>Installer Ardoise</DialogTitle>
         <DialogDescription>
-          Ajoutez l'app a votre ecran d'accueil pour la lancer en plein ecran et garder vos donnees hors ligne.
+          Ajoutez l'app à votre écran d'accueil pour la lancer en plein écran et garder vos données hors ligne.
         </DialogDescription>
         <ol className="space-y-3 text-sm">
           <li className="flex items-center gap-3">
@@ -22,7 +22,7 @@ export function InstallHelpDialog({ open, onOpenChange }: Props) {
           </li>
           <li className="flex items-center gap-3">
             <PlusSquare className="size-5 shrink-0 text-primary" />
-            <span>Choisissez "Sur l'ecran d'accueil", puis Ajouter.</span>
+            <span>Choisissez "Sur l'écran d'accueil", puis Ajouter.</span>
           </li>
         </ol>
       </DialogContent>

@@ -56,7 +56,7 @@ export function LeaveGroupDialog({ groupId, groupName, open, onOpenChange }: Pro
         </DialogDescription>
         {pending > 0 && (
           <p className="text-sm text-destructive">
-            {pending} modification{pending > 1 ? 's' : ''} pas encore synchronisee{pending > 1 ? 's' : ''} sera{pending > 1 ? 'ont' : ''} perdue{pending > 1 ? 's' : ''}. Repassez en ligne d'abord si vous voulez les garder.
+            {pending} modification{pending > 1 ? 's' : ''} pas encore synchronisée{pending > 1 ? 's' : ''} sera{pending > 1 ? 'ont' : ''} perdue{pending > 1 ? 's' : ''}. Repassez en ligne d'abord si vous voulez les garder.
           </p>
         )}
         <div className="flex justify-end gap-2">

@@ -202,3 +202,17 @@ Compteurs : **cargo 58/58** (33 → 58), **vitest 223/223** (200 → 223), tsc p
   est dans `deploy/ardoise.service`) puis `pm verify-app-links --re-verify` ; (2) ajouter
   l'empreinte de la cle d'application Play App Signing a la liste ; (3) captures TABLETTES
   (AVD 10" a creer) si Play les reclame ; (4) track interne 14 j si compte personnel recent.
+
+## 2026-12-11 — rapport de tests client (ardoisetest) : correctifs auth + polish
+
+- Fait : bugs SSE corrigés (`openSse` utilisait `getApiKey` au lieu de `apiKeyToSend` →
+  aucune clé sur les streams natifs ; un 401 sur un stream = tempête de reconnexion →
+  le stream s'arrête et se rouvre après auth, test de régression dans `use-sync.test.tsx`) ;
+  contexte du mot de passe (hint sur la page d'accueil, 404 vs réseau distingués au join,
+  dead-end `/g/<id>` expliqué) ; accents français sur ~50 chaînes UI + 2 tests ; toast de
+  confirmation d'export ; wording des états vides. Vérifiés non-bogues : stack d'avatars
+  (preuve pixel sur la capture du testeur), 403→register = self-heal par design.
+  Gate : vitest 228/228, `tsc -b`, `vite build` verts. Rapport : `/tmp/ardoisedev/REPORT.md`.
+- Suite : déployer en prod (runbook context/10) + rebuild mobile pour que le testeur
+  re-teste ; le watcher `scripts/watch-tester-folder.sh` (bg1) réveille la session quand
+  `/tmp/ardoisetest` change.

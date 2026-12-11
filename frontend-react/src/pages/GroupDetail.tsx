@@ -71,8 +71,13 @@ export function GroupDetail() {
   if (!data.group) {
     return (
       <main className="mx-auto max-w-md p-6">
-        <p className="text-sm text-muted-foreground">Groupe introuvable.</p>
-        <Link to="/" className="text-sm underline">Retour</Link>
+        {/* Not a bare dead end: say WHY the group is missing and where to go. */}
+        <p className="text-sm font-medium">Ce groupe n’est pas sur cet appareil.</p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Seuls les groupes rejoints via un lien d’invitation ou un code de partage apparaissent ici.
+          Ouvrez le lien reçu, ou saisissez le code sur la page d’accueil.
+        </p>
+        <Link to="/" className="mt-3 inline-block text-sm underline">Retour à l’accueil</Link>
       </main>
     )
   }
@@ -97,7 +102,7 @@ export function GroupDetail() {
     try {
       await deleteExpense(groupId, expense.id)
       tapFeedback()
-      toast.success('Depense supprimee', {
+      toast.success('Dépense supprimée', {
         action: {
           label: 'Annuler',
           onClick: () => {
@@ -195,7 +200,7 @@ export function GroupDetail() {
               <Share2 /> Partager
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setTheme(isDark ? 'light' : 'dark')}>
-              {isDark ? <Sun /> : <Moon />} {isDark ? 'Theme clair' : 'Theme sombre'}
+              {isDark ? <Sun /> : <Moon />} {isDark ? 'Thème clair' : 'Thème sombre'}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuLabel>Exporter</DropdownMenuLabel>
@@ -228,7 +233,7 @@ export function GroupDetail() {
       {expenses.length > 0 && (
         <Card className="mb-4 space-y-1 rounded-2xl border-0 bg-gradient-to-br from-primary to-[var(--primary-deep)] p-4 text-primary-foreground shadow-lg shadow-primary/25">
           <div className="flex items-baseline justify-between">
-            <span className="text-sm opacity-80">Total des depenses</span>
+            <span className="text-sm opacity-80">Total des dépenses</span>
             <span className="text-2xl font-semibold tabular-nums">
               {formatCents(totalCents, currency)}
             </span>
@@ -248,11 +253,11 @@ export function GroupDetail() {
       <button
         onClick={() => setParticipantsOpen(true)}
         className="mb-4 flex w-full items-center gap-2 text-left"
-        aria-label="Gerer les participants"
+        aria-label="Gérer les participants"
       >
         {members.length === 0 ? (
           <span className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Users className="size-4 shrink-0" /> Aucun participant. Touchez pour en ajouter.
+            <Users className="size-4 shrink-0" /> Aucun participant. Ajoutez-en un.
           </span>
         ) : (
           <>
@@ -279,7 +284,7 @@ export function GroupDetail() {
           onClick={() => setTab('expenses')}
           className={`cursor-pointer rounded-md py-1.5 text-sm font-medium transition-colors ${tab === 'expenses' ? 'bg-card shadow-sm' : 'text-muted-foreground'}`}
         >
-          Depenses
+          Dépenses
         </button>
         <button
           type="button"
@@ -303,8 +308,8 @@ export function GroupDetail() {
               </div>
               <p className="text-sm text-muted-foreground text-balance">
                 {members.length === 0
-                  ? "Ajoutez d'abord des participants, puis touchez + pour votre premiere depense."
-                  : 'Aucune depense. Touchez + pour ajouter la premiere.'}
+                  ? "Ajoutez d'abord des participants, puis touchez + pour votre première dépense."
+                  : 'Aucune dépense. Ajoutez-en une avec le bouton +.'}
               </p>
             </div>
           ) : (
@@ -347,9 +352,9 @@ export function GroupDetail() {
                         <MemberAvatar name={nameOf(e.paidBy)} seed={e.paidBy} size="md" />
                       )}
                       <div className="min-w-0 flex-1">
-                        <p className="truncate font-medium">{e.description || 'Depense'}</p>
+                        <p className="truncate font-medium">{e.description || 'Dépense'}</p>
                         <p className="truncate text-xs text-muted-foreground">
-                          {nameOf(e.paidBy)} a paye
+                          {nameOf(e.paidBy)} a payé
                         </p>
                       </div>
                       <span className="shrink-0 font-semibold tabular-nums">{formatCents(e.amountCents, currency)}</span>
@@ -358,7 +363,7 @@ export function GroupDetail() {
                 </Fragment>
               ))}
               <p className="pt-1 text-center text-xs text-muted-foreground sm:hidden">
-                Glissez une depense pour la modifier ou la supprimer.
+                Glissez une dépense pour la modifier ou la supprimer.
               </p>
             </>
           )}
@@ -411,7 +416,7 @@ export function GroupDetail() {
           </div>
 
           <div>
-            <h2 className="mb-2 text-sm font-medium text-muted-foreground">Remboursements suggeres</h2>
+            <h2 className="mb-2 text-sm font-medium text-muted-foreground">Remboursements suggérés</h2>
             {transfers.length === 0 ? (
               <Card className="flex items-center gap-2 p-4 text-sm text-emerald-600 dark:text-emerald-400">
                 <Check className="size-5" /> Tout est equilibre, personne ne doit rien.
@@ -428,7 +433,7 @@ export function GroupDetail() {
                       <span className="truncate font-medium">{label(t.toMemberId)}</span>
                       <span className="ml-auto shrink-0 tabular-nums font-semibold">{formatCents(t.amountCents, currency)}</span>
                       <Button size="sm" variant="outline" className="ml-1 h-8 shrink-0" disabled={settling} onClick={() => handleSettle(t)}>
-                        Regler
+                        Régler
                       </Button>
                     </Card>
                   </li>
@@ -478,7 +483,7 @@ export function GroupDetail() {
           <Button
             size="lg"
             className="size-14 rounded-full shadow-lg shadow-primary/30 transition-transform active:scale-90"
-            aria-label="Ajouter une depense"
+            aria-label="Ajouter une dépense"
           >
             <Plus className="size-6" />
           </Button>

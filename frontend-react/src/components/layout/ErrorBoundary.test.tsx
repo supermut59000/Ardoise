@@ -46,7 +46,7 @@ describe('ErrorBoundary', () => {
     // empty (React unmounts the whole tree) and a friend would see a white
     // screen with no way out.
     expect(container.textContent).toContain('Oups')
-    expect(container.textContent).toContain('Vos donnees sont en securite')
+    expect(container.textContent).toContain('Vos données sont en sécurité')
     expect(container.textContent).toContain('Recharger')
   })
 })

@@ -50,7 +50,7 @@ export function ApiKeyDialog({ open, onOpenChange }: Props) {
           <KeyRound className="size-5" /> Mot de passe du serveur
         </DialogTitle>
         <DialogDescription>
-          Ce serveur est protege. Saisissez le mot de passe une seule fois : il sera memorise sur cet appareil.
+          Ce serveur est protégé. Saisissez le mot de passe une seule fois : il sera mémorisé sur cet appareil.
         </DialogDescription>
 
         <form onSubmit={handleSubmit} className="space-y-3">
@@ -66,10 +66,10 @@ export function ApiKeyDialog({ open, onOpenChange }: Props) {
             <p className="text-sm text-destructive">Mot de passe incorrect.</p>
           )}
           {error === 'unreachable' && (
-            <p className="text-sm text-destructive">Serveur injoignable. Verifiez votre connexion puis reessayez.</p>
+            <p className="text-sm text-destructive">Serveur injoignable. Vérifiez votre connexion puis réessayez.</p>
           )}
           <Button type="submit" className="w-full" disabled={checking || !value.trim()}>
-            {checking ? 'Verification...' : 'Valider'}
+            {checking ? 'Vérification...' : 'Valider'}
           </Button>
         </form>
       </DialogContent>

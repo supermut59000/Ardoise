@@ -87,7 +87,7 @@ export function ExpenseForm() {
   if (isEdit && !existing) {
     return (
       <main className="mx-auto max-w-md p-6">
-        <p className="text-sm text-muted-foreground">Depense introuvable.</p>
+        <p className="text-sm text-muted-foreground">Dépense introuvable.</p>
         <Link to={`/g/${groupId}`} className="text-sm underline">Retour</Link>
       </main>
     )
@@ -206,7 +206,7 @@ export function ExpenseForm() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (amountCents === 0) return toast.error('Montant invalide')
-    if (!paidBy) return toast.error('Choisissez qui a paye')
+    if (!paidBy) return toast.error('Choisissez qui a payé')
     const err = validateSplit(splitMode, amountCents, shares)
     if (err) return toast.error(err)
 
@@ -238,7 +238,7 @@ export function ExpenseForm() {
     try {
       await deleteExpense(groupId, expenseId)
       // Undo re-creates the expense (new id): a delete op is terminal in the fold.
-      toast.success('Depense supprimee', {
+      toast.success('Dépense supprimée', {
         action: {
           label: 'Annuler',
           onClick: () => {
@@ -270,7 +270,7 @@ export function ExpenseForm() {
           </Button>
         </Link>
         <h1 className="text-xl font-semibold tracking-tight">
-          {isEdit ? 'Modifier la depense' : 'Nouvelle depense'}
+          {isEdit ? 'Modifier la dépense' : 'Nouvelle dépense'}
         </h1>
       </header>
 
@@ -322,7 +322,7 @@ export function ExpenseForm() {
         </div>
 
         <div className="space-y-1.5">
-          <label htmlFor="paidBy" className="text-sm font-medium">Paye par</label>
+          <label htmlFor="paidBy" className="text-sm font-medium">Payé par</label>
           <Select id="paidBy" value={paidBy} onChange={(e) => setPaidBy(e.target.value)}>
             {members.map((m) => (
               <option key={m.id} value={m.id}>{m.name}</option>
@@ -432,7 +432,7 @@ export function ExpenseForm() {
               <p className="text-xs text-destructive">{splitError}</p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                {splitMode === 'equal' && 'Part egale entre les participants selectionnes.'}
+                {splitMode === 'equal' && 'Part égale entre les participants sélectionnés.'}
                 {splitMode === 'shares' && 'Repartition selon le nombre de parts.'}
                 {splitMode === 'percent' && "Modifiez une part, le reste s'ajuste."}
                 {splitMode === 'exact' && "Modifiez un montant, le reste s'ajuste."}
@@ -444,7 +444,7 @@ export function ExpenseForm() {
                 onClick={resetSplit}
                 className="shrink-0 cursor-pointer text-xs text-muted-foreground underline transition-colors hover:text-foreground"
               >
-                Repartir egalement
+                Répartir également
               </button>
             )}
           </div>
@@ -459,7 +459,7 @@ export function ExpenseForm() {
 
           {isEdit && (
             <Button type="button" variant="ghost" className="w-full text-destructive" onClick={handleDelete}>
-              <Trash2 className="size-4" /> Supprimer cette depense
+              <Trash2 className="size-4" /> Supprimer cette dépense
             </Button>
           )}
         </div>

@@ -10,9 +10,23 @@ import { useSync } from './use-sync'
 const streamSignals: AbortSignal[] = []
 const perGroupSignals: AbortSignal[] = []
 let syncCount = 0
+let multiCalls = 0
+// 'park' keeps the stream open; 'reject401' makes it fail with an auth error.
+let multiMode: 'park' | 'reject401' = 'park'
 
-vi.mock('@/sync/client', () => ({
+vi.mock('@/sync/client', () => {
+  // Declared inside the factory: vi.mock hoists above the test-file body.
+  class SyncError extends Error {
+    status: number
+    constructor(message: string, status: number) {
+      super(message)
+      this.status = status
+    }
+  }
+  return {
   openGroupEventStreams: (_ids: string[], _onOp: () => void, signal: AbortSignal) => {
+    multiCalls++
+    if (multiMode === 'reject401') return Promise.reject(new SyncError('HTTP 401', 401))
     streamSignals.push(signal)
     return new Promise<void>(() => {}) // open until aborted
   },
@@ -20,14 +34,9 @@ vi.mock('@/sync/client', () => ({
     perGroupSignals.push(signal)
     return new Promise<void>(() => {})
   },
-  SyncError: class SyncError extends Error {
-    status: number
-    constructor(message: string, status: number) {
-      super(message)
-      this.status = status
-    }
-  },
-}))
+  SyncError,
+  }
+})
 vi.mock('@/db/dexie', () => ({
   db: { syncState: { toArray: async () => [{ groupId: 'g1' }] } },
 }))
@@ -56,6 +65,8 @@ beforeEach(() => {
   streamSignals.length = 0
   perGroupSignals.length = 0
   syncCount = 0
+  multiCalls = 0
+  multiMode = 'park'
   visibility = 'visible'
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
@@ -99,6 +110,18 @@ describe('useSync streams and tab visibility', () => {
     expect(streamSignals[1].aborted).toBe(false)
     // the catch-up sync ran on re-visibility (1 mount + 1 visible)
     expect(syncCount).toBe(2)
+  })
+
+  it('stops retrying the multi stream on 401 instead of storming the server', async () => {
+    multiMode = 'reject401'
+    act(() => root.render(<Harness />))
+    await flush()
+    expect(multiCalls).toBe(1)
+    // Without the guard the loop would retry after its 1s backoff.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1_300))
+    })
+    expect(multiCalls).toBe(1)
   })
 
   it('does not re-open a stream while the tab stays hidden', async () => {

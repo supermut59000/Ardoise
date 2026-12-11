@@ -287,7 +287,10 @@ export function syncOps(
  * fetch + ReadableStream. Rejects on non-2xx (e.g. 401/404 as a SyncError).
  */
 async function openSse(url: string, signal: AbortSignal): Promise<Response> {
-  const key = getApiKey()
+  // Same credential resolution as `request`: a stored owner password first,
+  // else the embedded public app key (mobile builds). Using getApiKey() alone
+  // sent NO key on native builds → permanent 401 reconnect loop on streams.
+  const key = apiKeyToSend()
   // Derive group token from the URL (incl. ?groups= for the multi-group stream)
   const groupToken = getGroupTokenFromPath(url)
   let res: Response

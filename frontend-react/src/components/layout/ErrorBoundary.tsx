@@ -30,9 +30,9 @@ export class ErrorBoundary extends Component<Props, State> {
     if (!this.state.hasError) return this.props.children
     return (
       <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col items-center justify-center gap-4 px-6 text-center">
-        <h1 className="text-xl font-semibold tracking-tight">Oups, quelque chose s'est mal passe</h1>
+        <h1 className="text-xl font-semibold tracking-tight">Oups, quelque chose s'est mal passé</h1>
         <p className="text-sm text-muted-foreground text-balance">
-          Vos donnees sont en securite sur cet appareil. Rechargez l'application pour continuer.
+          Vos données sont en sécurité sur cet appareil. Rechargez l'application pour continuer.
         </p>
         <button
           type="button"

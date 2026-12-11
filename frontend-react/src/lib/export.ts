@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core'
+import { toast } from 'sonner'
 import { db, ingestOps, type ArdoiseDB } from '@/db/dexie'
 import { activeExpenses, activeMembers, foldOps } from '@/sync/fold'
 import { computeOwed } from '@/domain/split'
@@ -170,7 +171,7 @@ export function buildCsvExport(members: Member[], expenses: Expense[]): string {
   // Same graceful fallback as the UI (D22): a member removed on another device
   // can still be referenced by an expense; never print a bare "?".
   const name = (id: string) => members.find((m) => m.id === id)?.name ?? 'Ancien participant'
-  const header = ['Date', 'Description', 'Montant', 'Paye par', 'Repartition']
+  const header = ['Date', 'Description', 'Montant', 'Payé par', 'Repartition']
 
   const rows = expenses.map((e) => {
     const owed = computeOwed(e.amountCents, e.splitMode, e.shares)
@@ -228,6 +229,9 @@ async function download(filename: string, mime: string, text: string): Promise<v
   a.download = filename
   a.click()
   URL.revokeObjectURL(url)
+  // The download itself is silent on screen; without this the user cannot tell
+  // whether the click did anything. (Native path: the share sheet IS feedback.)
+  toast.success(`Export téléchargé : ${filename}`)
 }
 
 const slug = (s: string) =>
